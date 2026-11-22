@@ -15,62 +15,78 @@ class LocalComicImageProvider
 
   final LocalComic comic;
 
+  static const _imageExts = {
+    "jpg",
+    "jpeg",
+    "png",
+    "webp",
+    "gif",
+    "jpe",
+  };
+
+  Future<File?> _findFallbackCover(Directory dir) async {
+    Directory? firstDir;
+    await for (var entity in dir.list()) {
+      if (entity is File) {
+        if (_imageExts.contains(entity.extension)) {
+          return entity;
+        }
+      } else if (entity is Directory) {
+        firstDir ??= entity;
+      }
+    }
+    if (firstDir != null) {
+      await for (var entity in firstDir.list()) {
+        if (entity is File && _imageExts.contains(entity.extension)) {
+          return entity;
+        }
+      }
+    }
+    return null;
+  }
+
   @override
   Future<Uint8List> load(chunkEvents, checkStop) async {
     File? file = comic.coverFile;
-    if (!await file.exists()) {
+    final dir = Directory(comic.baseDir);
+
+    Future<bool> canRead(File f) async {
+      try {
+        if (!await f.exists()) return false;
+        // exists() can be true for cloud placeholders that still fail to open.
+        final raf = await f.open();
+        await raf.close();
+        return true;
+      } catch (_) {
+        return false;
+      }
+    }
+
+    if (!await canRead(file)) {
       file = null;
-      var dir = Directory(comic.baseDir);
       if (!await dir.exists()) {
         throw "Error: Comic not found.";
       }
-      Directory? firstDir;
-      await for (var entity in dir.list()) {
-        if (entity is File) {
-          if ([
-            "jpg",
-            "jpeg",
-            "png",
-            "webp",
-            "gif",
-            "jpe",
-            "jpeg",
-          ].contains(entity.extension)) {
-            file = entity;
-            break;
-          }
-        } else if (entity is Directory) {
-          firstDir ??= entity;
-        }
-      }
-      if (file == null && firstDir != null) {
-        await for (var entity in firstDir.list()) {
-          if (entity is File) {
-            if ([
-              "jpg",
-              "jpeg",
-              "png",
-              "webp",
-              "gif",
-              "jpe",
-              "jpeg",
-            ].contains(entity.extension)) {
-              file = entity;
-              break;
-            }
-          }
-        }
+      try {
+        file = await _findFallbackCover(dir);
+      } catch (_) {
+        file = null;
       }
     }
     if (file == null) {
       throw "Error: Cover not found.";
     }
     checkStop();
-    var data = await file.readAsBytes();
-    if (data.isEmpty) {
-      throw "Exception: Empty file(${file.path}).";
+    try {
+      var data = await file.readAsBytes();
+      if (data.isEmpty) {
+        throw "Exception: Empty file(${file.path}).";
+      }
+      return data;
+    } on FileSystemException catch (e) {
+      // Missing / cloud-evicted files should not become unhandled crashes.
+      throw "Error: Cover not found. ($e)";
     }
-    return data;
   }
 
   @override

@@ -166,9 +166,16 @@ class JsEngine with _JSEngineApi, JsUiApi, Init {
             String key = message["key"];
             String settingKey = message["setting_key"];
             var source = ComicSource.find(key)!;
-            return source.data["settings"]?[settingKey] ??
-                source.settings?[settingKey]!['default'] ??
-                (throw "Setting not found: $settingKey");
+            final settingsData = source.data["settings"];
+            if (settingsData is Map) {
+              final saved = settingsData[settingKey];
+              if (saved != null) return saved;
+            }
+            final schema = source.settings?[settingKey];
+            if (schema != null && schema['default'] != null) {
+              return schema['default'];
+            }
+            throw "Setting not found: $settingKey";
           case "isLogged":
             return ComicSource.find(message["key"])!.isLogged;
           // temporary solution for [setTimeout] function

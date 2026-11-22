@@ -308,9 +308,333 @@ class _ReaderState extends State<Reader>
     );
   }
 
+  _ReaderScaffoldState? _scaffoldState;
+
+  int _currentPrimaryImageIndex({bool? singleFirstOverride, int? perPageOverride}) {
+    final singleFirst = singleFirstOverride ?? showSingleImageOnFirstPage();
+    final perPage = perPageOverride ?? imagesPerPage;
+    if (!singleFirst || perPage == 1) {
+      return (page - 1) * perPage + 1;
+    } else {
+      if (page <= 1) {
+        return 1;
+      } else {
+        return (page - 2) * perPage + 2;
+      }
+    }
+  }
+
+  int _pageForImageIndex(int imageIndex, {required bool singleFirst, required int perPage}) {
+    if (perPage == 1) return imageIndex;
+    if (singleFirst) {
+      if (imageIndex <= 1) return 1;
+      return ((imageIndex - 1) / perPage).ceil() + 1;
+    } else {
+      return (imageIndex / perPage).ceil();
+    }
+  }
+
+  void toggleDoublePageMode() {
+    final wasContinuous = mode.isContinuous;
+    final oldPerPage = imagesPerPage;
+    final imgIdx = _currentPrimaryImageIndex(perPageOverride: oldPerPage);
+    if (wasContinuous) {
+      mode = ReaderMode.galleryLeftToRight;
+      appdata.settings.updateReaderSetting(cid, type.sourceKey, 'readerMode', mode.key);
+    }
+    final settingKey = isPortrait
+        ? 'readerScreenPicNumberForPortrait'
+        : 'readerScreenPicNumberForLandscape';
+    final newPerPage = wasContinuous ? 2 : (oldPerPage == 2 ? 1 : 2);
+    appdata.settings.updateReaderSetting(cid, type.sourceKey, settingKey, newPerPage);
+    _lastImagesPerPage = newPerPage;
+    page = _pageForImageIndex(
+      imgIdx,
+      singleFirst: showSingleImageOnFirstPage(),
+      perPage: newPerPage,
+    ).clamp(1, math.max(1, maxPage));
+    update();
+    _scaffoldState?.update();
+    showToast(
+      message: newPerPage == 2 ? "已切换为双页跨页模式 (2P)" : "已切换为单页模式 (1P)",
+      context: context,
+      seconds: 1,
+    );
+  }
+
+  void toggleFirstPageSingleImage() {
+    final oldSingleFirst = showSingleImageOnFirstPage();
+    final newSingleFirst = !oldSingleFirst;
+    final currentPerPage = imagesPerPage;
+    final imgIdx = _currentPrimaryImageIndex(
+      singleFirstOverride: oldSingleFirst,
+      perPageOverride: currentPerPage,
+    );
+    appdata.settings.updateReaderSetting(
+      cid,
+      type.sourceKey,
+      'showSingleImageOnFirstPage',
+      newSingleFirst,
+    );
+    page = _pageForImageIndex(
+      imgIdx,
+      singleFirst: newSingleFirst,
+      perPage: currentPerPage,
+    ).clamp(1, math.max(1, maxPage));
+    update();
+    _scaffoldState?.update();
+    showToast(
+      message: newSingleFirst
+          ? "跨页对齐：已开启首页单页 (跨页配对顺延1页)"
+          : "跨页对齐：已关闭首页单页 (从第1页起双页配对)",
+      context: context,
+      seconds: 1,
+    );
+  }
+
+  void toggleReadingDirection() {
+    final nextMode = switch (mode) {
+      ReaderMode.galleryLeftToRight => ReaderMode.galleryRightToLeft,
+      ReaderMode.galleryRightToLeft => ReaderMode.galleryLeftToRight,
+      ReaderMode.continuousLeftToRight => ReaderMode.continuousRightToLeft,
+      ReaderMode.continuousRightToLeft => ReaderMode.continuousLeftToRight,
+      _ => ReaderMode.galleryRightToLeft,
+    };
+    mode = nextMode;
+    appdata.settings.updateReaderSetting(cid, type.sourceKey, 'readerMode', nextMode.key);
+    update();
+    _scaffoldState?.update();
+    final label = (nextMode == ReaderMode.galleryRightToLeft ||
+            nextMode == ReaderMode.continuousRightToLeft)
+        ? "阅读方向：日漫模式 (右←左)"
+        : "阅读方向：标准模式 (左→右)";
+    showToast(message: label, context: context, seconds: 1);
+  }
+
+  void cycleReaderMode() {
+    const cycle = [
+      ReaderMode.galleryLeftToRight,
+      ReaderMode.galleryRightToLeft,
+      ReaderMode.continuousTopToBottom,
+    ];
+    final idx = cycle.indexOf(mode);
+    final nextMode = cycle[(idx + 1) % cycle.length];
+    final imgIdx = _currentPrimaryImageIndex();
+    mode = nextMode;
+    appdata.settings.updateReaderSetting(cid, type.sourceKey, 'readerMode', nextMode.key);
+    _lastImagesPerPage = imagesPerPage;
+    page = _pageForImageIndex(
+      imgIdx,
+      singleFirst: showSingleImageOnFirstPage(),
+      perPage: imagesPerPage,
+    ).clamp(1, math.max(1, maxPage));
+    update();
+    _scaffoldState?.update();
+    final label = switch (nextMode) {
+      ReaderMode.galleryLeftToRight => "画廊翻页 (左→右)",
+      ReaderMode.galleryRightToLeft => "日漫翻页 (右←左)",
+      ReaderMode.continuousTopToBottom => "条漫连续滚动 (上↓下)",
+      _ => nextMode.key,
+    };
+    showToast(message: "阅读模式：$label", context: context, seconds: 1);
+  }
+
+  void showShortcutsHelpDialog() {
+    showDialog(
+      context: App.rootContext,
+      builder: (ctx) {
+        const shortcuts = <(String, String)>[
+          ("← / → 或 A / D", "左右翻页（自动适配左→右 / 日漫右←左方向）"),
+          ("Space / Shift+Space", "下一页 / 上一页（章末自动进下一章）"),
+          ("PageDown / PageUp", "下一页 / 上一页"),
+          ("Home / End", "跳至本章第一页 / 最后一页"),
+          ("[ / ] 或 Shift+←/→", "上一章 / 下一章"),
+          ("V 或 2", "一键切换 单页 (1P) / 双页跨页 (2P) 模式"),
+          ("S 或 O", "跨页对齐纠偏（切换首页单张，解决双页跨页错位）"),
+          ("R", "切换翻页方向（左→右 / 日漫右←左）"),
+          ("M", "循环切换阅读模式（左→右 / 日漫右←左 / 条漫滚动）"),
+          ("+ / - / 0", "放大画面 / 缩小画面 / 重置缩放 (100%)"),
+          ("Ctrl/⌘ + 触控板滚动", "无级缩放当前漫画页面"),
+          ("F / F11 / F12", "切换全屏沉浸模式"),
+          ("C", "打开章节目录抽屉"),
+          ("T / Enter", "显示 / 隐藏顶栏与底栏控制条"),
+          ("Esc", "退出全屏 / 收起工具栏 / 返回上一级"),
+          ("? 或 H", "显示此 macOS 快捷键指南"),
+        ];
+        return AlertDialog(
+          title: const Row(
+            children: [
+              Icon(Icons.keyboard_alt_outlined),
+              SizedBox(width: 8),
+              Text("macOS 阅读器快捷键指南"),
+            ],
+          ),
+          content: SizedBox(
+            width: 500,
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  for (final (keyLabel, desc) in shortcuts)
+                    Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 5),
+                      child: Row(
+                        crossAxisAlignment: CrossAxisAlignment.center,
+                        children: [
+                          Container(
+                            constraints: const BoxConstraints(minWidth: 165),
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 8,
+                              vertical: 4,
+                            ),
+                            decoration: BoxDecoration(
+                              color: Theme.of(ctx).colorScheme.secondaryContainer,
+                              borderRadius: BorderRadius.circular(6),
+                            ),
+                            child: Text(
+                              keyLabel,
+                              style: TextStyle(
+                                fontFamily: 'Menlo',
+                                fontSize: 12,
+                                fontWeight: FontWeight.w600,
+                                color: Theme.of(ctx).colorScheme.onSecondaryContainer,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 12),
+                          Expanded(
+                            child: Text(
+                              desc,
+                              style: const TextStyle(fontSize: 13),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          ),
+          actions: [
+            FilledButton(
+              onPressed: () => Navigator.of(ctx).pop(),
+              child: const Text("知道了"),
+            ),
+          ],
+        );
+      },
+    );
+  }
+
   void onKeyEvent(KeyEvent event) {
-    if (event.logicalKey == LogicalKeyboardKey.f12 && event is KeyUpEvent) {
-      fullscreen();
+    final primaryFocus = FocusManager.instance.primaryFocus;
+    if (primaryFocus != null &&
+        primaryFocus != focusNode &&
+        primaryFocus.context?.widget is EditableText) {
+      return;
+    }
+
+    final key = event.logicalKey;
+    final isShift = HardwareKeyboard.instance.isShiftPressed;
+
+    if (event is KeyDownEvent) {
+      if (key == LogicalKeyboardKey.f12 ||
+          key == LogicalKeyboardKey.f11 ||
+          key == LogicalKeyboardKey.keyF) {
+        fullscreen();
+        return;
+      }
+      if (key == LogicalKeyboardKey.escape) {
+        if (isFullscreen) {
+          fullscreen();
+        } else if (_scaffoldState != null && _scaffoldState!.isOpen) {
+          _scaffoldState!.openOrClose();
+        } else if (Navigator.of(context).canPop()) {
+          Navigator.of(context).pop();
+        }
+        return;
+      }
+      if (key == LogicalKeyboardKey.keyV || key == LogicalKeyboardKey.digit2) {
+        toggleDoublePageMode();
+        return;
+      }
+      if (key == LogicalKeyboardKey.keyS || key == LogicalKeyboardKey.keyO) {
+        toggleFirstPageSingleImage();
+        return;
+      }
+      if (key == LogicalKeyboardKey.keyR) {
+        toggleReadingDirection();
+        return;
+      }
+      if (key == LogicalKeyboardKey.keyM) {
+        cycleReaderMode();
+        return;
+      }
+      if (key == LogicalKeyboardKey.keyT || key == LogicalKeyboardKey.enter) {
+        _scaffoldState?.openOrClose();
+        return;
+      }
+      if (key == LogicalKeyboardKey.keyC) {
+        if (widget.chapters != null) {
+          _scaffoldState?.openChapterDrawer();
+        }
+        return;
+      }
+      if (key == LogicalKeyboardKey.slash || key == LogicalKeyboardKey.keyH) {
+        showShortcutsHelpDialog();
+        return;
+      }
+      if (key == LogicalKeyboardKey.equal || key == LogicalKeyboardKey.numpadAdd) {
+        _imageViewController?.zoomBy(1.25);
+        return;
+      }
+      if (key == LogicalKeyboardKey.minus || key == LogicalKeyboardKey.numpadSubtract) {
+        _imageViewController?.zoomBy(0.8);
+        return;
+      }
+      if (key == LogicalKeyboardKey.digit0 || key == LogicalKeyboardKey.numpad0) {
+        _imageViewController?.resetZoom();
+        return;
+      }
+      if (key == LogicalKeyboardKey.home) {
+        toPage(1);
+        _scaffoldState?.update();
+        return;
+      }
+      if (key == LogicalKeyboardKey.end) {
+        toPage(maxPage);
+        _scaffoldState?.update();
+        return;
+      }
+      if (key == LogicalKeyboardKey.bracketLeft ||
+          (isShift && key == LogicalKeyboardKey.arrowLeft)) {
+        toPrevChapter();
+        return;
+      }
+      if (key == LogicalKeyboardKey.bracketRight ||
+          (isShift && key == LogicalKeyboardKey.arrowRight)) {
+        toNextChapter();
+        return;
+      }
+      if (key == LogicalKeyboardKey.space ||
+          key == LogicalKeyboardKey.pageDown ||
+          key == LogicalKeyboardKey.pageUp) {
+        final backward = key == LogicalKeyboardKey.pageUp ||
+            (key == LogicalKeyboardKey.space && isShift);
+        if (mode.isGallery) {
+          if (backward) {
+            if (!toPrevPage() && !isFirstChapterOfGroup) {
+              toPrevChapter(toLastPage: true);
+            }
+          } else {
+            if (!toNextPage() && !isLastChapterOfGroup) {
+              toNextChapter();
+            }
+          }
+          _scaffoldState?.update();
+          return;
+        }
+      }
     }
     _imageViewController?.handleKeyEvent(event);
   }
@@ -804,6 +1128,10 @@ abstract interface class _ImageViewController {
   void handleLongPressUp(Offset location);
 
   void handleKeyEvent(KeyEvent event);
+
+  void zoomBy(double factor);
+
+  void resetZoom();
 
   /// Returns true if the event is handled.
   bool handleOnTap(Offset location);

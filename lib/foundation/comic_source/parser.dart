@@ -171,7 +171,18 @@ class ComicSourceParser {
 
     if (_checkExists("init")) {
       Future.delayed(const Duration(milliseconds: 50), () {
-        JsEngine().runCode("ComicSource.sources.$_key.init()");
+        try {
+          JsEngine().runCode("""
+            (function() {
+              var s = ComicSource.sources.$_key;
+              if (s && typeof s.init === 'function') {
+                s.init();
+              }
+            })()
+          """);
+        } catch (e, s) {
+          Log.error("ComicSource", "init failed for $_key: $e", s);
+        }
       });
     }
 
@@ -1168,8 +1179,13 @@ class ComicSourceParser {
         if (e.key is! String) {
           continue;
         }
+        final raw = e.value;
+        if (raw is! Map) {
+          // Ignore corrupted entries (plain string / number instead of schema map).
+          continue;
+        }
         var v = <String, dynamic>{};
-        for (var e2 in e.value.entries) {
+        for (var e2 in raw.entries) {
           if (e2.key is! String) {
             continue;
           }

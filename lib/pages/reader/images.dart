@@ -146,7 +146,7 @@ class _ReaderImagesState extends State<_ReaderImages> {
             true;
         return _GalleryMode(
           key: Key(
-            '${reader.mode.key}_${reader.imagesPerPage}_${showComments}_$showCommentsAtEnd',
+            '${reader.mode.key}_${reader.imagesPerPage}_${reader.showSingleImageOnFirstPage()}_${showComments}_$showCommentsAtEnd',
           ),
         );
       } else {
@@ -422,29 +422,84 @@ class _GalleryModeState extends State<_GalleryMode>
     );
   }
 
+  final _wideImageKeys = <String, bool>{};
+
+  void _inspectImageAspectRatio(String imageKey, ImageProvider provider) {
+    if (_wideImageKeys.containsKey(imageKey)) return;
+    final stream = provider.resolve(ImageConfiguration.empty);
+    late ImageStreamListener listener;
+    listener = ImageStreamListener(
+      (ImageInfo info, bool synchronousCall) {
+        final isWide = info.image.width > info.image.height * 1.18;
+        if (_wideImageKeys[imageKey] != isWide) {
+          _wideImageKeys[imageKey] = isWide;
+          if (!synchronousCall && mounted) {
+            if (SchedulerBinding.instance.schedulerPhase ==
+                SchedulerPhase.persistentCallbacks) {
+              SchedulerBinding.instance.addPostFrameCallback((_) {
+                if (mounted) {
+                  setState(() {});
+                }
+              });
+            } else {
+              setState(() {});
+            }
+          }
+        }
+        stream.removeListener(listener);
+      },
+      onError: (_, _) {
+        stream.removeListener(listener);
+      },
+    );
+    stream.addListener(listener);
+  }
+
   Widget buildPageImages(List<String> images, int startIndex) {
     Axis axis = (reader.mode == ReaderMode.galleryTopToBottom)
         ? Axis.vertical
         : Axis.horizontal;
 
     bool reverse = reader.mode == ReaderMode.galleryRightToLeft;
+    final originalIndices = List<int>.generate(
+      images.length,
+      (i) => startIndex + i + 1,
+    );
+    var displayImages = List<String>.from(images);
+    var displayIndices = List<int>.from(originalIndices);
     if (reverse) {
-      images = images.reversed.toList();
+      displayImages = displayImages.reversed.toList();
+      displayIndices = displayIndices.reversed.toList();
     }
 
     List<Widget> imageWidgets;
 
-    if (images.length == 2) {
+    if (displayImages.length == 2) {
+      final firstProvider = _createImageProviderFromKey(
+        displayImages[0],
+        context,
+        displayIndices[0],
+      );
+      final secondProvider = _createImageProviderFromKey(
+        displayImages[1],
+        context,
+        displayIndices[1],
+      );
+      _inspectImageAspectRatio(displayImages[0], firstProvider);
+      _inspectImageAspectRatio(displayImages[1], secondProvider);
+
+      final firstIsWide = _wideImageKeys[displayImages[0]] == true;
+      final secondIsWide = _wideImageKeys[displayImages[1]] == true;
+      final firstFlex = (firstIsWide && !secondIsWide) ? 2 : 1;
+      final secondFlex = (secondIsWide && !firstIsWide) ? 2 : 1;
+
       imageWidgets = [
         Expanded(
+          flex: firstFlex,
           child: ComicImage(
             width: double.infinity,
             height: double.infinity,
-            image: _createImageProviderFromKey(
-              images[0],
-              context,
-              startIndex + 1,
-            ),
+            image: firstProvider,
             fit: BoxFit.contain,
             alignment: axis == Axis.vertical
                 ? Alignment.bottomCenter
@@ -453,15 +508,18 @@ class _GalleryModeState extends State<_GalleryMode>
             onDispose: (state) => imageStates.remove(state),
           ),
         ),
+        if (axis == Axis.horizontal)
+          Container(
+            width: 1,
+            height: double.infinity,
+            color: Colors.black.withValues(alpha: 0.16),
+          ),
         Expanded(
+          flex: secondFlex,
           child: ComicImage(
             width: double.infinity,
             height: double.infinity,
-            image: _createImageProviderFromKey(
-              images[1],
-              context,
-              startIndex + 2,
-            ),
+            image: secondProvider,
             fit: BoxFit.contain,
             alignment: axis == Axis.vertical
                 ? Alignment.topCenter
@@ -472,22 +530,21 @@ class _GalleryModeState extends State<_GalleryMode>
         ),
       ];
     } else {
-      imageWidgets = images.map((imageKey) {
-        startIndex++;
-        ImageProvider imageProvider = _createImageProviderFromKey(
-          imageKey,
-          context,
-          startIndex,
-        );
-        return Expanded(
-          child: ComicImage(
-            image: imageProvider,
-            fit: BoxFit.contain,
-            onInit: (state) => imageStates.add(state),
-            onDispose: (state) => imageStates.remove(state),
+      imageWidgets = [
+        for (var i = 0; i < displayImages.length; i++)
+          Expanded(
+            child: ComicImage(
+              image: _createImageProviderFromKey(
+                displayImages[i],
+                context,
+                displayIndices[i],
+              ),
+              fit: BoxFit.contain,
+              onInit: (state) => imageStates.add(state),
+              onDispose: (state) => imageStates.remove(state),
+            ),
           ),
-        );
-      }).toList();
+      ];
     }
 
     return axis == Axis.vertical
@@ -510,6 +567,33 @@ class _GalleryModeState extends State<_GalleryMode>
   @override
   void toPage(int page) {
     controller.jumpToPage(page);
+  }
+
+  @override
+  void zoomBy(double factor) {
+    final pv = photoViewControllers[reader.page];
+    if (pv == null) return;
+    final baseScale = pv.scale ?? pv.getInitialScale?.call() ?? 1.0;
+    final initialScale = pv.getInitialScale?.call() ?? 1.0;
+    final target = (baseScale * factor).clamp(initialScale * 0.8, initialScale * 5.0);
+    if (pv.animateScale != null) {
+      pv.animateScale!.call(target);
+    } else {
+      pv.scale = target;
+    }
+  }
+
+  @override
+  void resetZoom() {
+    final pv = photoViewControllers[reader.page];
+    if (pv == null) return;
+    final initialScale = pv.getInitialScale?.call() ?? 1.0;
+    pv.position = Offset.zero;
+    if (pv.animateScale != null) {
+      pv.animateScale!.call(initialScale);
+    } else {
+      pv.scale = initialScale;
+    }
   }
 
   @override
@@ -559,23 +643,31 @@ class _GalleryModeState extends State<_GalleryMode>
   @override
   void handleKeyEvent(KeyEvent event) {
     bool? forward;
-    if (reader.mode == ReaderMode.galleryLeftToRight &&
-        event.logicalKey == LogicalKeyboardKey.arrowRight) {
+    final key = event.logicalKey;
+    final isRightKey =
+        key == LogicalKeyboardKey.arrowRight || key == LogicalKeyboardKey.keyD;
+    final isLeftKey =
+        key == LogicalKeyboardKey.arrowLeft || key == LogicalKeyboardKey.keyA;
+    final isDownKey =
+        key == LogicalKeyboardKey.arrowDown || key == LogicalKeyboardKey.keyJ;
+    final isUpKey =
+        key == LogicalKeyboardKey.arrowUp || key == LogicalKeyboardKey.keyK;
+
+    if (reader.mode == ReaderMode.galleryLeftToRight && isRightKey) {
       forward = true;
-    } else if (reader.mode == ReaderMode.galleryRightToLeft &&
-        event.logicalKey == LogicalKeyboardKey.arrowLeft) {
+    } else if (reader.mode == ReaderMode.galleryRightToLeft && isLeftKey) {
       forward = true;
-    } else if (reader.mode == ReaderMode.galleryTopToBottom &&
-        event.logicalKey == LogicalKeyboardKey.arrowDown) {
+    } else if (reader.mode == ReaderMode.galleryTopToBottom && isDownKey) {
       forward = true;
-    } else if (reader.mode == ReaderMode.galleryTopToBottom &&
-        event.logicalKey == LogicalKeyboardKey.arrowUp) {
+    } else if (reader.mode == ReaderMode.galleryTopToBottom && isUpKey) {
       forward = false;
-    } else if (reader.mode == ReaderMode.galleryLeftToRight &&
-        event.logicalKey == LogicalKeyboardKey.arrowLeft) {
+    } else if (reader.mode == ReaderMode.galleryLeftToRight && isLeftKey) {
       forward = false;
-    } else if (reader.mode == ReaderMode.galleryRightToLeft &&
-        event.logicalKey == LogicalKeyboardKey.arrowRight) {
+    } else if (reader.mode == ReaderMode.galleryRightToLeft && isRightKey) {
+      forward = false;
+    } else if (isDownKey) {
+      forward = true;
+    } else if (isUpKey) {
       forward = false;
     }
     if (event is KeyDownEvent) {
@@ -584,9 +676,13 @@ class _GalleryModeState extends State<_GalleryMode>
         keyRepeatTimer = null;
       }
       if (forward == true) {
-        reader.toPage(reader.page + 1);
+        if (!reader.toPage(reader.page + 1) && !reader.isLastChapterOfGroup) {
+          reader.toNextChapter();
+        }
       } else if (forward == false) {
-        reader.toPage(reader.page - 1);
+        if (!reader.toPage(reader.page - 1) && !reader.isFirstChapterOfGroup) {
+          reader.toPrevChapter(toLastPage: true);
+        }
       }
     }
     if (event is KeyRepeatEvent && keyRepeatTimer == null) {
@@ -1144,6 +1240,33 @@ class _ContinuousModeState extends State<_ContinuousMode>
   }
 
   @override
+  void zoomBy(double factor) {
+    final baseScale =
+        photoViewController.scale ??
+        photoViewController.getInitialScale?.call() ??
+        1.0;
+    final target = (baseScale * factor).clamp(1.0, 2.5);
+    if (photoViewController.animateScale != null) {
+      photoViewController.animateScale!.call(target);
+    } else {
+      photoViewController.scale = target;
+    }
+    onScaleUpdate(target);
+  }
+
+  @override
+  void resetZoom() {
+    final initialScale = photoViewController.getInitialScale?.call() ?? 1.0;
+    photoViewController.position = Offset.zero;
+    if (photoViewController.animateScale != null) {
+      photoViewController.animateScale!.call(initialScale);
+    } else {
+      photoViewController.scale = initialScale;
+    }
+    onScaleUpdate(initialScale);
+  }
+
+  @override
   void handleKeyEvent(KeyEvent event) {
     if (event.logicalKey == LogicalKeyboardKey.controlLeft ||
         event.logicalKey == LogicalKeyboardKey.controlRight) {
@@ -1158,36 +1281,58 @@ class _ContinuousModeState extends State<_ContinuousMode>
     if (event is KeyUpEvent) {
       return;
     }
+    final key = event.logicalKey;
+    final isShift = HardwareKeyboard.instance.isShiftPressed;
+    if (key == LogicalKeyboardKey.space ||
+        key == LogicalKeyboardKey.pageDown ||
+        key == LogicalKeyboardKey.pageUp) {
+      final backward = key == LogicalKeyboardKey.pageUp ||
+          (key == LogicalKeyboardKey.space && isShift);
+      final delta = (backward ? -1 : 1) * context.height * 0.82;
+      scrollController.animateTo(
+        (scrollController.offset + delta).clamp(
+          scrollController.position.minScrollExtent,
+          scrollController.position.maxScrollExtent,
+        ),
+        duration: const Duration(milliseconds: 220),
+        curve: Curves.easeOutCubic,
+      );
+      return;
+    }
+
     bool? forward;
-    if (reader.mode == ReaderMode.continuousLeftToRight &&
-        event.logicalKey == LogicalKeyboardKey.arrowRight) {
+    final isRightKey =
+        key == LogicalKeyboardKey.arrowRight || key == LogicalKeyboardKey.keyD;
+    final isLeftKey =
+        key == LogicalKeyboardKey.arrowLeft || key == LogicalKeyboardKey.keyA;
+    final isDownKey =
+        key == LogicalKeyboardKey.arrowDown || key == LogicalKeyboardKey.keyJ;
+    final isUpKey =
+        key == LogicalKeyboardKey.arrowUp || key == LogicalKeyboardKey.keyK;
+
+    if (reader.mode == ReaderMode.continuousLeftToRight && isRightKey) {
       forward = true;
-    } else if (reader.mode == ReaderMode.continuousRightToLeft &&
-        event.logicalKey == LogicalKeyboardKey.arrowLeft) {
+    } else if (reader.mode == ReaderMode.continuousRightToLeft && isLeftKey) {
       forward = true;
-    } else if (reader.mode == ReaderMode.continuousTopToBottom &&
-        event.logicalKey == LogicalKeyboardKey.arrowDown) {
+    } else if (reader.mode == ReaderMode.continuousTopToBottom && isDownKey) {
       forward = true;
-    } else if (reader.mode == ReaderMode.continuousTopToBottom &&
-        event.logicalKey == LogicalKeyboardKey.arrowUp) {
+    } else if (reader.mode == ReaderMode.continuousTopToBottom && isUpKey) {
       forward = false;
-    } else if (reader.mode == ReaderMode.continuousLeftToRight &&
-        event.logicalKey == LogicalKeyboardKey.arrowLeft) {
+    } else if (reader.mode == ReaderMode.continuousLeftToRight && isLeftKey) {
       forward = false;
-    } else if (reader.mode == ReaderMode.continuousRightToLeft &&
-        event.logicalKey == LogicalKeyboardKey.arrowRight) {
+    } else if (reader.mode == ReaderMode.continuousRightToLeft && isRightKey) {
       forward = false;
     }
     if (forward == true) {
       scrollController.animateTo(
-        scrollController.offset + context.height * 0.25,
-        duration: const Duration(milliseconds: 200),
+        scrollController.offset + context.height * 0.28,
+        duration: const Duration(milliseconds: 180),
         curve: Curves.ease,
       );
     } else if (forward == false) {
       scrollController.animateTo(
-        scrollController.offset - context.height * 0.25,
-        duration: const Duration(milliseconds: 200),
+        scrollController.offset - context.height * 0.28,
+        duration: const Duration(milliseconds: 180),
         curve: Curves.ease,
       );
     }

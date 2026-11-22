@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:isolate';
 
+import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart' show ChangeNotifier;
 import 'package:flutter_saf/flutter_saf.dart';
 import 'package:path_provider/path_provider.dart';
@@ -190,6 +191,30 @@ class LocalManager with ChangeNotifier {
     }
   }
 
+  static const _methodChannel = MethodChannel("venera/method_channel");
+
+  Future<void> _persistLocalPath(String newPath) async {
+    await File(
+      FilePath.join(App.dataPath, 'local_path'),
+    ).writeAsString(newPath);
+    if (App.isMacOS) {
+      try {
+        await _methodChannel.invokeMethod("saveLocalPathBookmark", newPath);
+      } catch (e) {
+        Log.error("IO", "Failed to save security-scoped bookmark: $e");
+      }
+    }
+  }
+
+  Future<void> _restoreSecurityScopedAccess() async {
+    if (!App.isMacOS) return;
+    try {
+      await _methodChannel.invokeMethod("restoreLocalPathBookmark");
+    } catch (e) {
+      Log.error("IO", "Failed to restore security-scoped bookmark: $e");
+    }
+  }
+
   // return error message if failed
   Future<String?> setNewPath(String newPath) async {
     var newDir = Directory(newPath);
@@ -201,14 +226,34 @@ class LocalManager with ChangeNotifier {
     }
     try {
       await copyDirectoryIsolate(directory, newDir);
-      await File(
-        FilePath.join(App.dataPath, 'local_path'),
-      ).writeAsString(newPath);
+      await _persistLocalPath(newPath);
     } catch (e, s) {
       Log.error("IO", e, s);
       return e.toString();
     }
     await directory.deleteContents(recursive: true);
+    path = newPath;
+    _checkNoMedia();
+    return null;
+  }
+
+  /// Use an existing directory as local storage without requiring it to be empty.
+  /// Does not move existing comics; only updates the configured path.
+  Future<String?> setExistingPath(String newPath) async {
+    var newDir = Directory(newPath);
+    if (!await newDir.exists()) {
+      return "Directory does not exist";
+    }
+    try {
+      // Verify we can actually write (sandbox / cloud providers).
+      var testFile = File(FilePath.join(newPath, 'venera_test'));
+      testFile.createSync();
+      testFile.deleteSync();
+      await _persistLocalPath(newPath);
+    } catch (e, s) {
+      Log.error("IO", e, s);
+      return e.toString();
+    }
     path = newPath;
     _checkNoMedia();
     return null;
@@ -237,16 +282,48 @@ class LocalManager with ChangeNotifier {
   }
 
   Future<void> _checkPathValidation() async {
+    // Re-acquire sandbox access before testing (macOS).
+    await _restoreSecurityScopedAccess();
+
     var testFile = File(FilePath.join(path, 'venera_test'));
     try {
       testFile.createSync();
       testFile.deleteSync();
+      return;
     } catch (e) {
+      // Write failed — still keep the path if it is readable (e.g. cloud provider
+      // with offline files / partial sandbox access). Only fall back when unusable.
+      try {
+        if (directory.existsSync()) {
+          directory.listSync(followLinks: false);
+          Log.warning(
+            "IO",
+            "Local path is readable but not writable: $path ($e). "
+            "Keeping path for reading; downloads may fail. "
+            "Re-select the folder in Settings to restore full access.",
+          );
+          return;
+        }
+      } catch (_) {}
+
       Log.error(
         "IO",
-        "Failed to create test file in local path: $e\nUsing default path instead.",
+        "Failed to access local path: $e\n"
+        "Keeping configured path in settings; using default path only for this session. "
+        "Re-select the folder in Settings to restore sandbox access on macOS.",
       );
-      path = await findDefaultPath();
+      // IMPORTANT: Do NOT overwrite local_path on disk.
+      // Auto-persisting a fallback previously made users "lose" their library
+      // (DB entries remain but files point to the wrong directory).
+      final fallback = await findDefaultPath();
+      try {
+        if (!Directory(fallback).existsSync()) {
+          await Directory(fallback).create(recursive: true);
+        }
+      } catch (e2, s2) {
+        Log.error("IO", "Failed to prepare default local path: $e2", s2);
+      }
+      path = fallback;
     }
   }
 
@@ -267,9 +344,12 @@ class LocalManager with ChangeNotifier {
         PRIMARY KEY (id, comic_type)
       );
     ''');
+    // Restore sandbox access before reading any path outside the container.
+    await _restoreSecurityScopedAccess();
+
     if (File(FilePath.join(App.dataPath, 'local_path')).existsSync()) {
-      path = File(FilePath.join(App.dataPath, 'local_path')).readAsStringSync();
-      if (!directory.existsSync()) {
+      path = File(FilePath.join(App.dataPath, 'local_path')).readAsStringSync().trim();
+      if (path.isEmpty || !directory.existsSync()) {
         path = await findDefaultPath();
       }
     } else {
@@ -277,12 +357,12 @@ class LocalManager with ChangeNotifier {
     }
     try {
       if (!directory.existsSync()) {
-        await directory.create();
+        await directory.create(recursive: true);
       }
     } catch (e, s) {
       Log.error("IO", "Failed to create local folder: $e", s);
     }
-    _checkPathValidation();
+    await _checkPathValidation();
     _checkNoMedia();
     await ComicSourceManager().ensureInit();
     restoreDownloadingTasks();

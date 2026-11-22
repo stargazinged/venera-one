@@ -38,6 +38,10 @@ class _AppSettingsState extends State<AppSettings> {
               result = (await picker.pickDirectory())?.path;
             } else if (App.isIOS) {
               result = await selectDirectoryIOS();
+            } else if (App.isMacOS) {
+              // Must use security-scoped picker so sandbox access persists.
+              var picker = DirectoryPicker();
+              result = (await picker.pickDirectory())?.path;
             } else {
               result = await selectDirectory();
             }
@@ -48,6 +52,11 @@ class _AppSettingsState extends State<AppSettings> {
               allowCancel: false,
             );
             var res = await LocalManager().setNewPath(result);
+            // If target already has comics, allow using it as-is (common after
+            // moving storage or re-granting macOS sandbox access).
+            if (res == "Directory is not empty") {
+              res = await LocalManager().setExistingPath(result);
+            }
             loadingDialog.close();
             if (res != null) {
               context.showMessage(message: res);

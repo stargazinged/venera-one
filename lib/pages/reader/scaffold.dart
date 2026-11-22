@@ -94,11 +94,15 @@ class _ReaderScaffoldState extends State<_ReaderScaffold> {
       SystemChrome.setPreferredOrientations(DeviceOrientation.values);
     }
     super.initState();
+    context.reader._scaffoldState = this;
     Future.delayed(const Duration(milliseconds: 200), addDragListener);
   }
 
   @override
   void dispose() {
+    if (context.reader._scaffoldState == this) {
+      context.reader._scaffoldState = null;
+    }
     sliderFocus.dispose();
     super.dispose();
   }
@@ -167,10 +171,14 @@ class _ReaderScaffoldState extends State<_ReaderScaffold> {
   }
 
   Widget buildTop() {
-    final epName =
-      context.reader.widget.chapters?.titles.elementAtOrNull(
-        context.reader.chapter - 1,
-      );
+    final reader = context.reader;
+    final epName = reader.widget.chapters?.titles.elementAtOrNull(
+      reader.chapter - 1,
+    );
+    final isDoublePage = reader.mode.isGallery && reader.imagesPerPage == 2;
+    final isSingleFirst = reader.showSingleImageOnFirstPage();
+    final isRTL = reader.mode == ReaderMode.galleryRightToLeft ||
+        reader.mode == ReaderMode.continuousRightToLeft;
 
     return BlurEffect(
       child: Container(
@@ -196,7 +204,7 @@ class _ReaderScaffoldState extends State<_ReaderScaffold> {
               const SizedBox(width: 8),
               Expanded(
                 child: epName == null ? Text(
-                  context.reader.widget.name,
+                  reader.widget.name,
                   style: ts.s18,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
@@ -205,7 +213,7 @@ class _ReaderScaffoldState extends State<_ReaderScaffold> {
                   mainAxisAlignment: MainAxisAlignment.center,
                   children: [
                     Text(
-                      context.reader.widget.name,
+                      reader.widget.name,
                       style: ts.s16,
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
@@ -220,6 +228,47 @@ class _ReaderScaffoldState extends State<_ReaderScaffold> {
                 ),
               ),
               const SizedBox(width: 8),
+              if (App.isDesktop) ...[
+                Tooltip(
+                  message: "切换单页 (1P) / 双页跨页 (2P) 模式 [快捷键: V 或 2]",
+                  child: TextButton.icon(
+                    onPressed: reader.toggleDoublePageMode,
+                    icon: Icon(
+                      isDoublePage ? Icons.auto_stories : Icons.crop_portrait,
+                      size: 18,
+                    ),
+                    label: Text(isDoublePage ? "双页 2P" : "单页 1P"),
+                  ),
+                ),
+                if (isDoublePage)
+                  Tooltip(
+                    message: "跨页对齐纠偏（切换首页单张，解决左右跨页错位）[快捷键: S]",
+                    child: TextButton.icon(
+                      onPressed: reader.toggleFirstPageSingleImage,
+                      icon: Icon(
+                        isSingleFirst ? Icons.looks_one : Icons.filter_2,
+                        size: 18,
+                      ),
+                      label: Text(isSingleFirst ? "跨页+1" : "标准配对"),
+                    ),
+                  ),
+                Tooltip(
+                  message: "切换阅读方向（左→右 / 日漫右←左）[快捷键: R]",
+                  child: IconButton(
+                    icon: Icon(
+                      isRTL ? Icons.format_textdirection_r_to_l : Icons.format_textdirection_l_to_r,
+                    ),
+                    onPressed: reader.toggleReadingDirection,
+                  ),
+                ),
+                Tooltip(
+                  message: "macOS 快捷键指南 [快捷键: ? 或 H]",
+                  child: IconButton(
+                    icon: const Icon(Icons.keyboard_alt_outlined),
+                    onPressed: reader.showShortcutsHelpDialog,
+                  ),
+                ),
+              ],
               if (shouldShowChapterComments())
                 Tooltip(
                   message: "Chapter Comments".tl,

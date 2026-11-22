@@ -290,6 +290,22 @@ class Settings with ChangeNotifier {
     notifyListeners();
   }
 
+  void updateReaderSetting(
+    String comicId,
+    String sourceKey,
+    String key,
+    dynamic value,
+  ) {
+    if (isComicSpecificSettingsEnabled(comicId, sourceKey)) {
+      setReaderSetting(comicId, sourceKey, key, value);
+    } else if (isDeviceSpecificSettingsEnabled()) {
+      setDeviceReaderSetting(key, value);
+    } else {
+      this[key] = value;
+    }
+    appdata.saveData();
+  }
+
   void resetComicReaderSettings(String key) {
     (_data['comicSpecificSettings'] as Map).remove(key);
     notifyListeners();

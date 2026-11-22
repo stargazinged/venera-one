@@ -18,6 +18,42 @@ import 'package:venera/utils/translations.dart';
 class ComicSourcePage extends StatelessWidget {
   const ComicSourcePage({super.key});
 
+  static List<String> _buildCandidateUrls(String rawUrl) {
+    final candidates = <String>[rawUrl];
+    if (rawUrl.contains("cdn.jsdelivr.net/gh/")) {
+      candidates.add(
+        rawUrl.replaceFirst("cdn.jsdelivr.net/gh/", "fastly.jsdelivr.net/gh/"),
+      );
+      final ghPath = rawUrl.split("cdn.jsdelivr.net/gh/").last;
+      if (ghPath.contains("@")) {
+        final normalized = ghPath.replaceFirst("@", "/");
+        candidates.add("https://raw.githubusercontent.com/$normalized");
+      }
+    }
+    return candidates;
+  }
+
+  static Future<Response<String>> _getWithMirrorFallback(String rawUrl) async {
+    Object? lastError;
+    for (final candidate in _buildCandidateUrls(rawUrl)) {
+      try {
+        final res = await AppDio().get<String>(
+          candidate,
+          options: Options(
+            responseType: ResponseType.plain,
+            headers: {"cache-time": "no"},
+          ),
+        );
+        if (res.statusCode == 200 && (res.data?.isNotEmpty ?? false)) {
+          return res;
+        }
+      } catch (e) {
+        lastError = e;
+      }
+    }
+    throw lastError ?? Exception("Failed to fetch $rawUrl");
+  }
+
   static Future<void> update(
     ComicSource source, [
     bool showLoading = true,
@@ -41,13 +77,7 @@ class ComicSourcePage extends StatelessWidget {
       );
     }
     try {
-      var res = await AppDio().get<String>(
-        source.url,
-        options: Options(
-          responseType: ResponseType.plain,
-          headers: {"cache-time": "no"},
-        ),
-      );
+      var res = await _getWithMirrorFallback(source.url);
       if (cancel) return;
       controller?.close();
       await ComicSourceParser().parse(res.data!, source.filePath);
@@ -73,31 +103,36 @@ class ComicSourcePage extends StatelessWidget {
     if (ComicSource.all().isEmpty) {
       return 0;
     }
-    var dio = AppDio();
-    var res = await dio.get<String>(appdata.settings['comicSourceListUrl']);
-    if (res.statusCode != 200) {
+    try {
+      var res = await _getWithMirrorFallback(
+        appdata.settings['comicSourceListUrl'],
+      );
+      if (res.statusCode != 200 || res.data == null) {
+        return -1;
+      }
+      var list = jsonDecode(res.data!) as List;
+      var versions = <String, String>{};
+      for (var source in list) {
+        versions[source['key']] = source['version'];
+      }
+      var shouldUpdate = <String>[];
+      for (var source in ComicSource.all()) {
+        if (versions.containsKey(source.key) &&
+            compareSemVer(versions[source.key]!, source.version)) {
+          shouldUpdate.add(source.key);
+        }
+      }
+      if (shouldUpdate.isNotEmpty) {
+        var updates = <String, String>{};
+        for (var key in shouldUpdate) {
+          updates[key] = versions[key]!;
+        }
+        ComicSourceManager().updateAvailableUpdates(updates);
+      }
+      return shouldUpdate.length;
+    } catch (_) {
       return -1;
     }
-    var list = jsonDecode(res.data!) as List;
-    var versions = <String, String>{};
-    for (var source in list) {
-      versions[source['key']] = source['version'];
-    }
-    var shouldUpdate = <String>[];
-    for (var source in ComicSource.all()) {
-      if (versions.containsKey(source.key) &&
-          compareSemVer(versions[source.key]!, source.version)) {
-        shouldUpdate.add(source.key);
-      }
-    }
-    if (shouldUpdate.isNotEmpty) {
-      var updates = <String, String>{};
-      for (var key in shouldUpdate) {
-        updates[key] = versions[key]!;
-      }
-      ComicSourceManager().updateAvailableUpdates(updates);
-    }
-    return shouldUpdate.length;
   }
 
   @override
@@ -259,6 +294,11 @@ class _BodyState extends State<_Body> {
                   onPressed: help,
                 ),
                 _CheckUpdatesButton(),
+                FilledButton.tonalIcon(
+                  icon: const Icon(Icons.sync),
+                  label: Text("Update All".tl),
+                  onPressed: _updateAllSources,
+                ),
               ],
             ).paddingHorizontal(12).paddingVertical(8),
             const SizedBox(height: 8),
@@ -266,6 +306,43 @@ class _BodyState extends State<_Body> {
         ),
       ),
     );
+  }
+
+  Future<void> _updateAllSources() async {
+    final sources = ComicSource.all()
+        .where((s) => s.url.isURL)
+        .toList();
+    if (sources.isEmpty) {
+      context.showMessage(message: "No updates".tl);
+      return;
+    }
+    var loadingController = showLoadingDialog(
+      App.rootContext,
+      message: "Updating".tl,
+      withProgress: true,
+    );
+    int completed = 0;
+    int failed = 0;
+    for (final source in sources) {
+      try {
+        await ComicSourcePage.update(source, false);
+      } catch (e) {
+        failed++;
+        Log.error("ComicSourceUpdate", "Failed to update ${source.name}: $e");
+      }
+      completed++;
+      loadingController.setProgress(completed / sources.length);
+    }
+    loadingController.close();
+    await ComicSourceManager().reload();
+    App.forceRebuild();
+    if (mounted) {
+      context.showMessage(
+        message: failed == 0
+            ? "Updated ${sources.length} comic sources"
+            : "Updated ${sources.length - failed}/${sources.length} comic sources",
+      );
+    }
   }
 
   void _selectFile() async {

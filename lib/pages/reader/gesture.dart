@@ -126,11 +126,53 @@ class _ReaderGestureDetectorState extends AutomaticGlobalState<_ReaderGestureDet
       },
       onPointerSignal: (event) {
         if (event is PointerScrollEvent) {
-          onMouseWheel(event.scrollDelta.dy > 0);
+          onPointerScroll(event);
         }
       },
       child: widget.child,
     );
+  }
+
+  DateTime? _lastWheelTurnTime;
+
+  void onPointerScroll(PointerScrollEvent event) {
+    final dx = event.scrollDelta.dx;
+    final dy = event.scrollDelta.dy;
+
+    if (HardwareKeyboard.instance.isControlPressed ||
+        HardwareKeyboard.instance.isMetaPressed) {
+      if (dy.abs() > 2.0) {
+        reader._imageViewController?.zoomBy(dy < 0 ? 1.12 : 0.89);
+      }
+      return;
+    }
+
+    if (!context.reader.mode.key.startsWith('gallery')) {
+      return;
+    }
+
+    final useVertical = dy.abs() >= dx.abs();
+    final primaryDelta = useVertical ? dy : dx;
+    if (primaryDelta.abs() < 8.0) {
+      return;
+    }
+
+    final now = DateTime.now();
+    if (_lastWheelTurnTime != null &&
+        now.difference(_lastWheelTurnTime!) <
+            const Duration(milliseconds: 160)) {
+      return;
+    }
+    _lastWheelTurnTime = now;
+
+    final bool forward;
+    if (!useVertical &&
+        context.reader.mode == ReaderMode.galleryRightToLeft) {
+      forward = primaryDelta < 0;
+    } else {
+      forward = primaryDelta > 0;
+    }
+    onMouseWheel(forward);
   }
 
   void onMouseWheel(bool forward) {

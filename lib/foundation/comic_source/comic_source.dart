@@ -253,8 +253,14 @@ class ComicSource {
           if (e.key is! String) {
             continue;
           }
+          // Some sources (e.g. copy_manga refreshAppApi) may overwrite a setting
+          // schema object with a plain string. Skip invalid entries instead of crashing.
+          final raw = e.value;
+          if (raw is! Map) {
+            continue;
+          }
           var v = <String, dynamic>{};
-          for (var e2 in e.value.entries) {
+          for (var e2 in raw.entries) {
             if (e2.key is! String) {
               continue;
             }
@@ -266,7 +272,7 @@ class ComicSource {
           }
           newMap[e.key] = v;
         }
-        return newMap;
+        return newMap.isEmpty ? settings : newMap;
       }
       return null;
     } catch (e) {

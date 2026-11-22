@@ -205,7 +205,9 @@ class DirectoryPicker {
     if (path.startsWith(App.cachePath)) {
       Directory(path).deleteIgnoreError();
     }
-    if (App.isIOS || App.isMacOS) {
+    // iOS only: release transient security-scoped access from the picker.
+    // macOS keeps app-scoped bookmarks for the whole session (and across launches).
+    if (App.isIOS) {
       _methodChannel.invokeMethod("stopAccessingSecurityScopedResource");
     }
   });

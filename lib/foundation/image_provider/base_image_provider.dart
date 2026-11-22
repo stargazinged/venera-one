@@ -75,13 +75,28 @@ abstract class BaseImageProvider<T extends BaseImageProvider<T>>
         } on _ImageLoadingStopException {
           rethrow;
         } catch (e) {
-          if (e.toString().contains("Invalid Status Code: 404")) {
+          final msg = e.toString();
+          if (msg.contains("Invalid Status Code: 404")) {
             rethrow;
           }
-          if (e.toString().contains("Invalid Status Code: 403")) {
+          if (msg.contains("Invalid Status Code: 403")) {
             rethrow;
           }
-          if (e.toString().contains("handshake")) {
+          // Local / missing comic errors are not transient.
+          if (msg.contains("Comic not found") ||
+              msg.contains("Cover not found") ||
+              msg.contains("PathNotFoundException") ||
+              msg.contains("No such file or directory")) {
+            rethrow;
+          }
+          // Transient TLS / connection / timeout — retry with backoff.
+          if (msg.contains("handshake") ||
+              msg.contains("tls handshake") ||
+              msg.contains("UnexpectedEof") ||
+              msg.contains("RhttpConnectionException") ||
+              msg.contains("RhttpTimeoutException") ||
+              msg.contains("Connection error") ||
+              msg.contains("timed out")) {
             if (retryTime < 5) {
               retryTime = 5;
             }
