@@ -440,7 +440,7 @@ class _GalleryModeState extends State<_GalleryMode>
             }
           } else {
             reader.setPage(i);
-            context.readerScaffold.update();
+            context.readerScaffold.updatePageInfo();
             // Auto close toolbar when entering chapter comments page
             if (isChapterCommentsPage(i) && context.readerScaffold.isOpen) {
               context.readerScaffold.openOrClose();
@@ -545,16 +545,18 @@ class _GalleryModeState extends State<_GalleryMode>
       imageWidgets = [
         Expanded(
           flex: firstFlex,
-          child: ComicImage(
-            width: double.infinity,
-            height: double.infinity,
-            image: firstProvider,
-            fit: BoxFit.contain,
-            alignment: axis == Axis.vertical
-                ? Alignment.bottomCenter
-                : Alignment.centerRight,
-            onInit: (state) => imageStates.add(state),
-            onDispose: (state) => imageStates.remove(state),
+          child: RepaintBoundary(
+            child: ComicImage(
+              width: double.infinity,
+              height: double.infinity,
+              image: firstProvider,
+              fit: BoxFit.contain,
+              alignment: axis == Axis.vertical
+                  ? Alignment.bottomCenter
+                  : Alignment.centerRight,
+              onInit: (state) => imageStates.add(state),
+              onDispose: (state) => imageStates.remove(state),
+            ),
           ),
         ),
         if (axis == Axis.horizontal)
@@ -565,16 +567,18 @@ class _GalleryModeState extends State<_GalleryMode>
           ),
         Expanded(
           flex: secondFlex,
-          child: ComicImage(
-            width: double.infinity,
-            height: double.infinity,
-            image: secondProvider,
-            fit: BoxFit.contain,
-            alignment: axis == Axis.vertical
-                ? Alignment.topCenter
-                : Alignment.centerLeft,
-            onInit: (state) => imageStates.add(state),
-            onDispose: (state) => imageStates.remove(state),
+          child: RepaintBoundary(
+            child: ComicImage(
+              width: double.infinity,
+              height: double.infinity,
+              image: secondProvider,
+              fit: BoxFit.contain,
+              alignment: axis == Axis.vertical
+                  ? Alignment.topCenter
+                  : Alignment.centerLeft,
+              onInit: (state) => imageStates.add(state),
+              onDispose: (state) => imageStates.remove(state),
+            ),
           ),
         ),
       ];
@@ -582,15 +586,17 @@ class _GalleryModeState extends State<_GalleryMode>
       imageWidgets = [
         for (var i = 0; i < displayImages.length; i++)
           Expanded(
-            child: ComicImage(
-              image: _createImageProviderFromKey(
-                displayImages[i],
-                context,
-                displayIndices[i],
+            child: RepaintBoundary(
+              child: ComicImage(
+                image: _createImageProviderFromKey(
+                  displayImages[i],
+                  context,
+                  displayIndices[i],
+                ),
+                fit: BoxFit.contain,
+                onInit: (state) => imageStates.add(state),
+                onDispose: (state) => imageStates.remove(state),
               ),
-              fit: BoxFit.contain,
-              onInit: (state) => imageStates.add(state),
-              onDispose: (state) => imageStates.remove(state),
             ),
           ),
       ];
@@ -902,7 +908,7 @@ class _ContinuousModeState extends State<_ContinuousMode>
     page = page.clamp(1, reader.maxPage);
     if (page != reader.page) {
       reader.setPage(page);
-      context.readerScaffold.update();
+      context.readerScaffold.updatePageInfo();
     }
     cacheImages(page);
   }
@@ -1054,16 +1060,18 @@ class _ContinuousModeState extends State<_ContinuousMode>
 
         ImageProvider image = _createImageProvider(index, context);
 
-        return ColoredBox(
-          color: context.colorScheme.surface,
-          child: ComicImage(
-            filterQuality: FilterQuality.medium,
-            image: image,
-            width: width,
-            height: height,
-            fit: BoxFit.contain,
-            onInit: (state) => imageStates.add(state),
-            onDispose: (state) => imageStates.remove(state),
+        return RepaintBoundary(
+          child: ColoredBox(
+            color: context.colorScheme.surface,
+            child: ComicImage(
+              filterQuality: FilterQuality.medium,
+              image: image,
+              width: width,
+              height: height,
+              fit: BoxFit.contain,
+              onInit: (state) => imageStates.add(state),
+              onDispose: (state) => imageStates.remove(state),
+            ),
           ),
         );
       },

@@ -9,8 +9,15 @@ class _ReaderScaffold extends StatefulWidget {
   State<_ReaderScaffold> createState() => _ReaderScaffoldState();
 }
 
-class _ReaderScaffoldState extends State<_ReaderScaffold> {
+class _ReaderScaffoldState extends State<_ReaderScaffold>
+    with SingleTickerProviderStateMixin {
   bool _isOpen = false;
+
+  late final AnimationController _toolbarController;
+  late final Animation<Offset> _topBarOffset;
+  late final Animation<Offset> _bottomBarOffset;
+  final ValueNotifier<int> _pageInfoRevision = ValueNotifier<int>(0);
+  bool _lastIsOnChapterCommentsPage = false;
 
   static const kTopBarHeight = 56.0;
 
@@ -84,6 +91,23 @@ class _ReaderScaffoldState extends State<_ReaderScaffold> {
 
   @override
   void initState() {
+    _toolbarController = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 180),
+    );
+    _topBarOffset = Tween<Offset>(
+      begin: const Offset(0, -1),
+      end: Offset.zero,
+    ).animate(_toolbarController);
+    _bottomBarOffset = Tween<Offset>(
+      begin: const Offset(0, 1),
+      end: Offset.zero,
+    ).animate(_toolbarController);
+    _toolbarController.addStatusListener((status) {
+      if (status == AnimationStatus.dismissed && mounted) {
+        setState(() {});
+      }
+    });
     sliderFocus.canRequestFocus = false;
     sliderFocus.addListener(() {
       if (sliderFocus.hasFocus) {
@@ -103,6 +127,8 @@ class _ReaderScaffoldState extends State<_ReaderScaffold> {
     if (context.reader._scaffoldState == this) {
       context.reader._scaffoldState = null;
     }
+    _toolbarController.dispose();
+    _pageInfoRevision.dispose();
     sliderFocus.dispose();
     super.dispose();
   }
@@ -119,6 +145,11 @@ class _ReaderScaffoldState extends State<_ReaderScaffold> {
     }
     setState(() {
       _isOpen = !_isOpen;
+      if (_isOpen) {
+        _toolbarController.forward();
+      } else {
+        _toolbarController.reverse();
+      }
     });
   }
 
@@ -126,22 +157,41 @@ class _ReaderScaffoldState extends State<_ReaderScaffold> {
 
   void update() {
     if (mounted) {
+      _pageInfoRevision.value++;
       setState(() {});
+    }
+  }
+
+  void updatePageInfo() {
+    if (!mounted) return;
+    final isOnComments = context.reader.isOnChapterCommentsPage;
+    if (_isOpen ||
+        !_toolbarController.isDismissed ||
+        isOnComments != _lastIsOnChapterCommentsPage) {
+      _pageInfoRevision.value++;
+      setState(() {});
+    } else {
+      _pageInfoRevision.value++;
     }
   }
 
   @override
   Widget build(BuildContext context) {
     final isOnChapterCommentsPage = context.reader.isOnChapterCommentsPage;
+    _lastIsOnChapterCommentsPage = isOnChapterCommentsPage;
+    final showToolbars = _isOpen || !_toolbarController.isDismissed;
     return Stack(
       children: [
         Positioned.fill(
-          child: AbsorbPointer(
-            absorbing: context.reader.isPageAnimating,
-            child: widget.child,
+          child: RepaintBoundary(
+            child: AbsorbPointer(
+              absorbing: context.reader.isPageAnimating,
+              child: widget.child,
+            ),
           ),
         ),
-        if (appdata.settings['showPageNumberInReader'] == true && !isOnChapterCommentsPage)
+        if (appdata.settings['showPageNumberInReader'] == true &&
+            !isOnChapterCommentsPage)
           buildPageInfoText(),
         if (!isOnChapterCommentsPage)
           buildStatusInfo(),
@@ -151,23 +201,27 @@ class _ReaderScaffoldState extends State<_ReaderScaffold> {
           bottom: showFloatingButtonValue == 0 ? -58 : 36,
           child: buildEpChangeButton(),
         ),
-        AnimatedPositioned(
-          duration: const Duration(milliseconds: 180),
-          top: _isOpen ? 0 : -(kTopBarHeight + context.padding.top),
-          left: 0,
-          right: 0,
-          height: kTopBarHeight + context.padding.top,
-          child: buildTop(),
-        ),
-        AnimatedPositioned(
-          duration: const Duration(milliseconds: 180),
-          bottom: _isOpen
-              ? 0
-              : -(kBottomBarHeight + MediaQuery.of(context).padding.bottom),
-          left: 0,
-          right: 0,
-          child: buildBottom(),
-        ),
+        if (showToolbars)
+          Positioned(
+            top: 0,
+            left: 0,
+            right: 0,
+            height: kTopBarHeight + context.padding.top,
+            child: SlideTransition(
+              position: _topBarOffset,
+              child: buildTop(),
+            ),
+          ),
+        if (showToolbars)
+          Positioned(
+            bottom: 0,
+            left: 0,
+            right: 0,
+            child: SlideTransition(
+              position: _bottomBarOffset,
+              child: buildBottom(),
+            ),
+          ),
       ],
     );
   }
@@ -649,36 +703,41 @@ class _ReaderScaffoldState extends State<_ReaderScaffold> {
   }
 
   Widget buildPageInfoText() {
-    var epName =
-        context.reader.widget.chapters?.titles.elementAtOrNull(
-          context.reader.chapter - 1,
-        ) ??
-        "E${context.reader.chapter}";
-    if (epName.length > 8) {
-      epName = "${epName.substring(0, 8)}...";
-    }
-    var pageText = "${context.reader.page}/${context.reader.maxPage}";
-    var text = context.reader.widget.chapters != null
-        ? "$epName : $pageText"
-        : pageText;
-
     return Positioned(
       bottom: 13,
       left: 25,
-      child: Stack(
-        children: [
-          Text(
-            text,
-            style: TextStyle(
-              fontSize: 14,
-              foreground: Paint()
-                ..style = PaintingStyle.stroke
-                ..strokeWidth = 1.4
-                ..color = context.colorScheme.onInverseSurface,
-            ),
-          ),
-          Text(text),
-        ],
+      child: ValueListenableBuilder<int>(
+        valueListenable: _pageInfoRevision,
+        builder: (context, _, _) {
+          var epName =
+              context.reader.widget.chapters?.titles.elementAtOrNull(
+                context.reader.chapter - 1,
+              ) ??
+              "E${context.reader.chapter}";
+          if (epName.length > 8) {
+            epName = "${epName.substring(0, 8)}...";
+          }
+          var pageText = "${context.reader.page}/${context.reader.maxPage}";
+          var text = context.reader.widget.chapters != null
+              ? "$epName : $pageText"
+              : pageText;
+
+          return Stack(
+            children: [
+              Text(
+                text,
+                style: TextStyle(
+                  fontSize: 14,
+                  foreground: Paint()
+                    ..style = PaintingStyle.stroke
+                    ..strokeWidth = 1.4
+                    ..color = context.colorScheme.onInverseSurface,
+                ),
+              ),
+              Text(text),
+            ],
+          );
+        },
       ),
     );
   }

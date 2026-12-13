@@ -5,7 +5,6 @@ import 'dart:ffi' as ffi;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
-import 'package:flutter/widgets.dart' show ChangeNotifier;
 import 'package:sqlite3/sqlite3.dart';
 import 'package:venera/foundation/comic_source/comic_source.dart';
 import 'package:venera/foundation/comic_type.dart';
@@ -14,6 +13,7 @@ import 'package:venera/foundation/image_provider/image_favorites_provider.dart';
 import 'package:venera/foundation/log.dart';
 import 'package:venera/utils/channel.dart';
 import 'package:venera/utils/ext.dart';
+import 'package:venera/utils/sqlite.dart';
 import 'package:venera/utils/translations.dart';
 
 import 'app.dart';
@@ -187,13 +187,30 @@ class HistoryManager with ChangeNotifier {
 
   late Database _db;
 
+  @visibleForTesting
+  Database get database => _db;
+
+  void checkpoint() => checkpointSqliteDatabase(_db);
+
   int get length => _db.select("select count(*) from history;").first[0] as int;
 
-  /// Cache of history (id, type) keys. Improve the performance of find operation.
-  Map<(String, int), bool>? _cachedHistoryIds;
+  /// Cache of history (id, type) -> (page, maxPage) progress tuples.
+  /// Enables O(1) pure-memory lookups for tile badges and completion filters
+  /// with zero SQLite queries during scroll/build.
+  Map<(String, int), (int, int?)>? _cachedProgress;
 
-  /// Cache records recently modified by the app. Improve the performance of listeners.
+  static const int _maxCachedHistories = 64;
+
+  /// Cache records recently accessed/modified by the app.
   final cachedHistories = <(String, int), History>{};
+
+  void _putCachedHistory((String, int) key, History item) {
+    cachedHistories.remove(key);
+    cachedHistories[key] = item;
+    while (cachedHistories.length > _maxCachedHistories) {
+      cachedHistories.remove(cachedHistories.keys.first);
+    }
+  }
 
   bool isInitialized = false;
 
@@ -202,6 +219,9 @@ class HistoryManager with ChangeNotifier {
       return;
     }
     _db = sqlite3.open("${App.dataPath}/history.db");
+    configureSqliteDatabase(_db);
+    _cachedProgress = null;
+    cachedHistories.clear();
 
     _db.execute("""
         create table if not exists history  (
@@ -228,6 +248,7 @@ class HistoryManager with ChangeNotifier {
       create index if not exists idx_history_time on history (time DESC);
     """);
 
+    updateCache();
     notifyListeners();
     ImageFavoriteManager().init();
     isInitialized = true;
@@ -272,15 +293,12 @@ class HistoryManager with ChangeNotifier {
       _haveAsyncTask = false;
     }
     final cacheKey = (newItem.id, newItem.type.value);
-    if (_cachedHistoryIds == null) {
+    if (_cachedProgress == null) {
       updateCache();
     } else {
-      _cachedHistoryIds![cacheKey] = true;
+      _cachedProgress![cacheKey] = (newItem.page, newItem.maxPage);
     }
-    cachedHistories[cacheKey] = newItem;
-    if (cachedHistories.length > 10) {
-      cachedHistories.remove(cachedHistories.keys.first);
-    }
+    _putCachedHistory(cacheKey, newItem);
     notifyListeners();
   }
 
@@ -302,21 +320,19 @@ class HistoryManager with ChangeNotifier {
       newItem.group
     ]);
     final cacheKey = (newItem.id, newItem.type.value);
-    if (_cachedHistoryIds == null) {
+    if (_cachedProgress == null) {
       updateCache();
     } else {
-      _cachedHistoryIds![cacheKey] = true;
+      _cachedProgress![cacheKey] = (newItem.page, newItem.maxPage);
     }
-    cachedHistories[cacheKey] = newItem;
-    if (cachedHistories.length > 10) {
-      cachedHistories.remove(cachedHistories.keys.first);
-    }
+    _putCachedHistory(cacheKey, newItem);
     notifyListeners();
   }
 
   void clearHistory() {
     _db.execute("delete from history;");
-    updateCache();
+    _cachedProgress = {};
+    cachedHistories.clear();
     notifyListeners();
   }
 
@@ -350,36 +366,50 @@ void clearUnfavoritedHistory() {
       delete from history
       where id == ? and type == ?;
     """, [id, type.value]);
-    updateCache();
+    final cacheKey = (id, type.value);
+    _cachedProgress?.remove(cacheKey);
+    cachedHistories.remove(cacheKey);
     notifyListeners();
   }
 
   void updateCache() {
-    _cachedHistoryIds = {};
+    final progress = <(String, int), (int, int?)>{};
     var res = _db.select("""
-        select id, type from history;
+        select id, type, page, max_page from history;
       """);
     for (var element in res) {
-      _cachedHistoryIds![(element["id"] as String, element["type"] as int)] =
-          true;
+      progress[(element["id"] as String, element["type"] as int)] = (
+        (element["page"] as int?) ?? 0,
+        element["max_page"] as int?,
+      );
     }
+    _cachedProgress = progress;
     for (var key in cachedHistories.keys.toList()) {
-      if (!_cachedHistoryIds!.containsKey(key)) {
+      if (!_cachedProgress!.containsKey(key)) {
         cachedHistories.remove(key);
       }
     }
   }
 
+  /// O(1) pure-memory lookup for `(page, maxPage)` reading progress.
+  (int, int?)? findProgress(String id, ComicType type) {
+    if (_cachedProgress == null) {
+      updateCache();
+    }
+    return _cachedProgress![(id, type.value)];
+  }
+
   History? find(String id, ComicType type) {
-    if (_cachedHistoryIds == null) {
+    if (_cachedProgress == null) {
       updateCache();
     }
     final cacheKey = (id, type.value);
-    if (!_cachedHistoryIds!.containsKey(cacheKey)) {
+    if (!_cachedProgress!.containsKey(cacheKey)) {
       return null;
     }
-    if (cachedHistories.containsKey(cacheKey)) {
-      return cachedHistories[cacheKey];
+    final cached = cachedHistories[cacheKey];
+    if (cached != null) {
+      return cached;
     }
 
     var res = _db.select("""
@@ -387,9 +417,12 @@ void clearUnfavoritedHistory() {
       where id == ? and type == ?;
     """, [id, type.value]);
     if (res.isEmpty) {
+      _cachedProgress!.remove(cacheKey);
       return null;
     }
-    return History.fromRow(res.first);
+    final history = History.fromRow(res.first);
+    _putCachedHistory(cacheKey, history);
+    return history;
   }
 
   List<History> getAll() {
@@ -420,6 +453,9 @@ void clearUnfavoritedHistory() {
 
   void close() {
     isInitialized = false;
+    _cachedProgress = null;
+    cachedHistories.clear();
+    ImageFavoriteManager().clearCache();
     _db.dispose();
   }
 

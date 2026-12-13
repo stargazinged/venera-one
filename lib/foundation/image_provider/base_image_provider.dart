@@ -13,21 +13,38 @@ abstract class BaseImageProvider<T extends BaseImageProvider<T>>
   const BaseImageProvider();
 
   static const int maxImagePixel = 2560 * 1440;
+  static const int maxTallImageWidth = 1440;
 
-  static TargetImageSize _getTargetSize(int width, int height) {
+  @visibleForTesting
+  static TargetImageSize computeTargetSize(int width, int height) {
     // ignore invalid size
     if (width <= 0 || height <= 0) {
       return TargetImageSize(width: width, height: height);
     }
-    // ignore too wide or too tall image
     final imageRatio = width / height;
-    if (imageRatio > 2 || imageRatio < 0.5) {
+    // For tall webtoon strips, clamp width independently while preserving
+    // aspect ratio instead of decoding full-width multi-megapixel bitmaps.
+    if (imageRatio < 0.5) {
+      if (width > maxTallImageWidth) {
+        final scale = maxTallImageWidth / width;
+        return TargetImageSize(
+          width: maxTallImageWidth,
+          height: max(1, (height * scale).round()),
+        );
+      }
+      return TargetImageSize(width: width, height: height);
+    }
+    // ignore too wide panoramic images
+    if (imageRatio > 2) {
       return TargetImageSize(width: width, height: height);
     }
     // resize if too large
     if (width * height > maxImagePixel) {
       final ratio = sqrt(maxImagePixel / (width * height));
-      return TargetImageSize(width: (width * ratio).round(), height: (height * ratio).round());
+      return TargetImageSize(
+        width: (width * ratio).round(),
+        height: (height * ratio).round(),
+      );
     }
     return TargetImageSize(width: width, height: height);
   }
@@ -129,7 +146,7 @@ abstract class BaseImageProvider<T extends BaseImageProvider<T>>
         final buffer = await ImmutableBuffer.fromUint8List(data);
         return await decode(
           buffer,
-          getTargetSize: enableResize ? _getTargetSize : null,
+          getTargetSize: enableResize ? computeTargetSize : null,
         );
       } catch (e) {
         final cacheKey = diskCacheKey;

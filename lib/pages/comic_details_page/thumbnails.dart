@@ -56,6 +56,8 @@ class _ComicThumbnailsState extends State<_ComicThumbnails> {
 
   @override
   Widget build(BuildContext context) {
+    final thumbnailCacheWidth =
+        (200 * MediaQuery.devicePixelRatioOf(context)).ceil();
     return MultiSliver(
       children: [
         SliverToBoxAdapter(
@@ -127,6 +129,9 @@ class _ComicThumbnailsState extends State<_ComicThumbnails> {
                             fit: BoxFit.contain,
                             width: double.infinity,
                             height: double.infinity,
+                            cacheWidth: part == null && thumbnailCacheWidth > 0
+                                ? thumbnailCacheWidth
+                                : null,
                             part: part,
                           ),
                         ),

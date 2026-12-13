@@ -1,7 +1,9 @@
 import 'dart:async';
 import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:flutter_qjs/flutter_qjs.dart';
+import 'package:venera/foundation/app.dart';
 import 'package:venera/foundation/cache_manager.dart';
 import 'package:venera/foundation/comic_source/comic_source.dart';
 import 'package:venera/foundation/consts.dart';
@@ -10,6 +12,33 @@ import 'package:venera/utils/image.dart';
 import 'app_dio.dart';
 
 abstract class ImageDownloader {
+  static AppDio? _dio;
+  static bool _dioInitializedWithApp = false;
+
+  static AppDio get _sharedDio {
+    if (_dio == null || _dioInitializedWithApp != App.isInitialized) {
+      _dioInitializedWithApp = App.isInitialized;
+      _dio = AppDio();
+    }
+    return _dio!;
+  }
+
+  @visibleForTesting
+  static AppDio get sharedDioForTesting => _sharedDio;
+
+  @visibleForTesting
+  static Future<Uint8List> collectStreamBytes(
+    Stream<Uint8List> stream, {
+    void Function(int currentBytes)? onProgress,
+  }) async {
+    final builder = BytesBuilder(copy: false);
+    await for (final chunk in stream) {
+      builder.add(chunk);
+      onProgress?.call(builder.length);
+    }
+    return builder.takeBytes();
+  }
+
   static String thumbnailCacheKey(String url, String? sourceKey, [String? cid]) {
     return "$url@$sourceKey${cid != null ? '@$cid' : ''}";
   }
@@ -59,47 +88,54 @@ abstract class ImageDownloader {
       }
     }
 
-    var dio = AppDio(BaseOptions(
-      headers: Map<String, dynamic>.from(configs['headers']),
-      method: configs['method'] ?? 'GET',
-      responseType: ResponseType.stream,
-    ));
-
     String requestUrl = configs['url'] ?? url;
     if (requestUrl.startsWith('//')) {
       requestUrl = 'https:$requestUrl';
     }
-    var req = await dio.request<ResponseBody>(requestUrl,
-        data: configs['data']);
+    var req = await _sharedDio.request<ResponseBody>(
+      requestUrl,
+      data: configs['data'],
+      options: Options(
+        headers: Map<String, dynamic>.from(configs['headers']),
+        method: configs['method'] ?? 'GET',
+        responseType: ResponseType.stream,
+      ),
+    );
     var stream = req.data?.stream ?? (throw "Error: Empty response body.");
     int? expectedBytes = req.data!.contentLength;
     if (expectedBytes == -1) {
       expectedBytes = null;
     }
-    var buffer = <int>[];
+    final builder = BytesBuilder(copy: false);
     await for (var data in stream) {
-      buffer.addAll(data);
+      builder.add(data);
       if (expectedBytes != null) {
         yield ImageDownloadProgress(
-          currentBytes: buffer.length,
+          currentBytes: builder.length,
           totalBytes: expectedBytes,
         );
       }
     }
 
+    Uint8List bytes = builder.takeBytes();
+
     if (configs['onResponse'] is JSInvokable) {
-      final uint8List = Uint8List.fromList(buffer);
-      buffer = (configs['onResponse'] as JSInvokable)([uint8List]);
-      (configs['onResponse'] as JSInvokable).free();
+      final invokable = configs['onResponse'] as JSInvokable;
+      try {
+        final result = invokable([bytes]);
+        bytes = result is Uint8List ? result : Uint8List.fromList(result);
+      } finally {
+        invokable.free();
+      }
     }
 
-    if (buffer.isNotEmpty) {
-      await CacheManager().writeCache(cacheKey, buffer);
+    if (bytes.isNotEmpty) {
+      await CacheManager().writeCache(cacheKey, bytes);
     }
     yield ImageDownloadProgress(
-      currentBytes: buffer.length,
-      totalBytes: buffer.length,
-      imageBytes: Uint8List.fromList(buffer),
+      currentBytes: bytes.length,
+      totalBytes: bytes.length,
+      imageBytes: bytes,
     );
   }
 
@@ -181,47 +217,50 @@ abstract class ImageDownloader {
           };
         }
 
-        var dio = AppDio(BaseOptions(
-          headers: configs['headers'],
-          method: configs['method'] ?? 'GET',
-          responseType: ResponseType.stream,
-        ));
-
-        var req = await dio.request<ResponseBody>(configs['url'] ?? imageKey,
-            data: configs['data']);
+        var req = await _sharedDio.request<ResponseBody>(
+          configs['url'] ?? imageKey,
+          data: configs['data'],
+          options: Options(
+            headers: configs['headers'] is Map
+                ? Map<String, dynamic>.from(configs['headers'])
+                : null,
+            method: configs['method'] ?? 'GET',
+            responseType: ResponseType.stream,
+          ),
+        );
         var stream = req.data?.stream ?? (throw "Error: Empty response body.");
         int? expectedBytes = req.data!.contentLength;
         if (expectedBytes == -1) {
           expectedBytes = null;
         }
-        var buffer = <int>[];
-        await for (var data in stream) {
-          buffer.addAll(data);
+        final builder = BytesBuilder(copy: false);
+        await for (var chunk in stream) {
+          builder.add(chunk);
           yield ImageDownloadProgress(
-            currentBytes: buffer.length,
+            currentBytes: builder.length,
             totalBytes: expectedBytes,
           );
         }
 
-        if (configs['onResponse'] is JSInvokable) {
-          dynamic result = (configs['onResponse'] as JSInvokable)([Uint8List.fromList(buffer)]);
-          if (result is Future) {
-            result = await result;
-          }
-          if (result is List<int>) {
-            buffer = result;
-          } else {
-            throw "Error: Invalid onResponse result.";
-          }
-          (configs['onResponse'] as JSInvokable).free();
-        }
+        Uint8List data = builder.takeBytes();
 
-        Uint8List data;
-        if (buffer is Uint8List) {
-          data = buffer;
-        } else {
-          data = Uint8List.fromList(buffer);
-          buffer.clear();
+        if (configs['onResponse'] is JSInvokable) {
+          final invokable = configs['onResponse'] as JSInvokable;
+          try {
+            dynamic result = invokable([data]);
+            if (result is Future) {
+              result = await result;
+            }
+            if (result is Uint8List) {
+              data = result;
+            } else if (result is List<int>) {
+              data = Uint8List.fromList(result);
+            } else {
+              throw "Error: Invalid onResponse result.";
+            }
+          } finally {
+            invokable.free();
+          }
         }
 
         if (configs['modifyImage'] != null) {

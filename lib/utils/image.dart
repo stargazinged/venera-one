@@ -66,9 +66,14 @@ class Image {
           .trim());
     }
     var data = Uint32List(width * height);
-    for (var j = 0; j < height; j++) {
-      for (var i = 0; i < width; i++) {
-        data[j * width + i] = _data[(j + y) * this.width + i + x];
+    final srcStride = this.width;
+    if (x == 0 && width == srcStride) {
+      data.setRange(0, width * height, _data, y * srcStride);
+    } else {
+      for (var j = 0; j < height; j++) {
+        final dstStart = j * width;
+        final srcStart = (j + y) * srcStride + x;
+        data.setRange(dstStart, dstStart + width, _data, srcStart);
       }
     }
     return Image(data, width, height);
@@ -89,9 +94,19 @@ class Image {
       '''
           .trim());
     }
-    for (var j = 0; j < image.height && (j + y) < height; j++) {
-      for (var i = 0; i < image.width && (i + x) < width; i++) {
-        _data[(j + y) * width + i + x] = image._data[j * image.width + i];
+    final copyWidth = image.width;
+    final copyHeight = image.height;
+    if (x == 0 && copyWidth == width) {
+      _data.setRange(y * width, (y + copyHeight) * width, image._data, 0);
+    } else {
+      for (var j = 0; j < copyHeight; j++) {
+        final dstStart = (j + y) * width + x;
+        _data.setRange(
+          dstStart,
+          dstStart + copyWidth,
+          image._data,
+          j * copyWidth,
+        );
       }
     }
   }
@@ -126,10 +141,20 @@ class Image {
       '''
           .trim());
     }
-    for (var j = 0; j < height; j++) {
-      for (var i = 0; i < width; i++) {
-        _data[(j + y) * this.width + i + x] =
-            image._data[(j + srcY) * image.width + i + srcX];
+    final dstStride = this.width;
+    final srcStride = image.width;
+    if (x == 0 && srcX == 0 && width == dstStride && width == srcStride) {
+      _data.setRange(
+        y * dstStride,
+        (y + height) * dstStride,
+        image._data,
+        srcY * srcStride,
+      );
+    } else {
+      for (var j = 0; j < height; j++) {
+        final dstStart = (j + y) * dstStride + x;
+        final srcStart = (j + srcY) * srcStride + srcX;
+        _data.setRange(dstStart, dstStart + width, image._data, srcStart);
       }
     }
   }
@@ -303,6 +328,22 @@ class JsEngine {
 
 var _tasksCount = 0;
 
+Future<String>? _cachedInitJsFuture;
+
+Future<String> _loadInitJs() {
+  final cached = _cachedInitJsFuture;
+  if (cached != null) return cached;
+  late final Future<String> future;
+  future = rootBundle.loadString('assets/init.js').catchError((Object e, StackTrace s) {
+    if (identical(_cachedInitJsFuture, future)) {
+      _cachedInitJsFuture = null;
+    }
+    Error.throwWithStackTrace(e, s);
+  });
+  _cachedInitJsFuture = future;
+  return future;
+}
+
 Future<Uint8List> modifyImageWithScript(Uint8List data, String script) async {
   while (_tasksCount > 3) {
     await Future.delayed(const Duration(milliseconds: 200));
@@ -310,7 +351,7 @@ Future<Uint8List> modifyImageWithScript(Uint8List data, String script) async {
   _tasksCount++;
   try {
     var image = await Image.decodeImage(data);
-    var initJs = await rootBundle.loadString('assets/init.js');
+    var initJs = await _loadInitJs();
     return await Isolate.run(() {
       var jsEngine = JsEngine();
       try {

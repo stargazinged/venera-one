@@ -10,6 +10,7 @@ import 'package:venera/foundation/image_provider/local_favorite_image.dart';
 import 'package:venera/foundation/local.dart';
 import 'package:venera/foundation/log.dart';
 import 'package:venera/pages/follow_updates_page.dart';
+import 'package:venera/utils/sqlite.dart';
 import 'package:venera/utils/tags_translation.dart';
 import 'dart:io';
 
@@ -212,6 +213,17 @@ class LocalFavoritesManager with ChangeNotifier {
 
   late Database _db;
 
+  @visibleForTesting
+  Database get database => _db;
+
+  void checkpoint() => checkpointSqliteDatabase(_db);
+
+  List<String>? _cachedFolderNames;
+
+  void _invalidateFolderNamesCache() {
+    _cachedFolderNames = null;
+  }
+
   late Map<String, int> counts;
 
   var _hashedIds = <int, int>{};
@@ -246,6 +258,8 @@ class LocalFavoritesManager with ChangeNotifier {
   Future<void> init() async {
     counts = {};
     _db = sqlite3.open("${App.dataPath}/local_favorite.db");
+    configureSqliteDatabase(_db);
+    _invalidateFolderNamesCache();
     _db.execute("""
       create table if not exists folder_order (
         folder_name text primary key,
@@ -260,6 +274,7 @@ class LocalFavoritesManager with ChangeNotifier {
       );
     """);
     var folderNames = _getFolderNamesWithDB();
+    _cachedFolderNames = folderNames;
     for (var folder in folderNames) {
       _validateFolderTable(folder);
       var columns = _db.select("""
@@ -271,14 +286,16 @@ class LocalFavoritesManager with ChangeNotifier {
           add column translated_tags TEXT;
         """);
         var comics = getFolderComics(folder);
-        for (var comic in comics) {
-          var translatedTags = _translateTags(comic.tags);
-          _db.execute("""
-            update "$folder"
-            set translated_tags = ?
-            where id == ? and type == ?;
-          """, [translatedTags, comic.id, comic.type.value]);
-        }
+        runInSqliteTransaction(_db, () {
+          for (var comic in comics) {
+            var translatedTags = _translateTags(comic.tags);
+            _db.execute("""
+              update "$folder"
+              set translated_tags = ?
+              where id == ? and type == ?;
+            """, [translatedTags, comic.id, comic.type.value]);
+          }
+        });
       }
     }
     await appdata.ensureInit();
@@ -384,30 +401,28 @@ class LocalFavoritesManager with ChangeNotifier {
     final folders = _getTablesWithDB();
     folders.removeWhere((e) => !isValidFolderName(e));
     var folderToOrder = <String, int>{};
-    for (var folder in folders) {
-      var res = _db.select("""
-        select * from folder_order
-        where folder_name == ?;
-      """, [folder]);
-      if (res.isNotEmpty) {
-        folderToOrder[folder] = res.first["order_value"];
-      } else {
-        folderToOrder[folder] = 0;
-      }
+    var orderRows =
+        _db.select("select folder_name, order_value from folder_order;");
+    for (var row in orderRows) {
+      folderToOrder[row["folder_name"] as String] =
+          (row["order_value"] as int?) ?? 0;
     }
     folders.sort((a, b) {
-      return folderToOrder[a]! - folderToOrder[b]!;
+      return (folderToOrder[a] ?? 0) - (folderToOrder[b] ?? 0);
     });
     return folders;
   }
 
   void updateOrder(List<String> folders) {
-    for (int i = 0; i < folders.length; i++) {
-      _db.execute("""
-        insert or replace into folder_order (folder_name, order_value)
-        values (?, ?);
-      """, [folders[i], i]);
-    }
+    runInSqliteTransaction(_db, () {
+      for (int i = 0; i < folders.length; i++) {
+        _db.execute("""
+          insert or replace into folder_order (folder_name, order_value)
+          values (?, ?);
+        """, [folders[i], i]);
+      }
+    });
+    _invalidateFolderNamesCache();
     notifyListeners();
   }
 
@@ -419,7 +434,8 @@ class LocalFavoritesManager with ChangeNotifier {
     """).first["c"];
   }
 
-  List<String> get folderNames => _getFolderNamesWithDB();
+  List<String> get folderNames =>
+      List<String>.from(_cachedFolderNames ??= _getFolderNamesWithDB());
 
   int maxValue(String folder) {
     _validateFolderTable(folder);
@@ -574,8 +590,9 @@ class LocalFavoritesManager with ChangeNotifier {
         primary key (id, type)
       );
     """);
-    notifyListeners();
+    _invalidateFolderNamesCache();
     counts[name] = 0;
+    notifyListeners();
     return name;
   }
 
@@ -641,7 +658,7 @@ class LocalFavoritesManager with ChangeNotifier {
   /// add comic to a folder.
   /// return true if success, false if already exists
   bool addComic(String folder, FavoriteItem comic,
-      [int? order, String? updateTime]) {
+      [int? order, String? updateTime, bool notify = true]) {
     _validateFolderTable(folder);
     if (!existsFolder(folder)) {
       throw Exception("Folder does not exists");
@@ -699,7 +716,9 @@ class LocalFavoritesManager with ChangeNotifier {
     }
     var hash = comic.id.hashCode ^ comic.type.value;
     _hashedIds[hash] = (_hashedIds[hash] ?? 0) + 1;
-    notifyListeners();
+    if (notify) {
+      notifyListeners();
+    }
     return true;
   }
 
@@ -843,13 +862,16 @@ class LocalFavoritesManager with ChangeNotifier {
   /// delete a folder
   void deleteFolder(String name) {
     _validateFolderTable(name);
-    _db.execute("""
-      drop table "$name";
-    """);
-    _db.execute("""
-      delete from folder_order
-      where folder_name == ?;
-    """, [name]);
+    runInSqliteTransaction(_db, () {
+      _db.execute("""
+        drop table "$name";
+      """);
+      _db.execute("""
+        delete from folder_order
+        where folder_name == ?;
+      """, [name]);
+    });
+    _invalidateFolderNamesCache();
     counts.remove(name);
     refreshHashedIds();
     notifyListeners();
@@ -944,6 +966,7 @@ class LocalFavoritesManager with ChangeNotifier {
   }
 
   Future<void> clearAll() async {
+    _invalidateFolderNamesCache();
     _db.dispose();
     File("${App.dataPath}/local_favorite.db").deleteSync();
     await init();
@@ -1000,6 +1023,7 @@ class LocalFavoritesManager with ChangeNotifier {
       set folder_name = ?
       where folder_name == ?;
     """, [after, before]);
+    _invalidateFolderNamesCache();
     counts[after] = counts[before] ?? 0;
     counts.remove(before);
     notifyListeners();
@@ -1184,13 +1208,16 @@ class LocalFavoritesManager with ChangeNotifier {
       folder = "$folder($i)";
     }
     createFolder(folder);
-    for (var comic in data["comics"]) {
-      try {
-        addComic(folder, FavoriteItem.fromJson(comic));
-      } catch (e) {
-        Log.error("Import Data", e.toString());
+    runInSqliteTransaction(_db, () {
+      for (var comic in data["comics"]) {
+        try {
+          addComic(folder, FavoriteItem.fromJson(comic), null, null, false);
+        } catch (e) {
+          Log.error("Import Data", e.toString());
+        }
       }
-    }
+    });
+    notifyListeners();
   }
 
   void prepareTableForFollowUpdates(String table, [bool clearData = true]) {
@@ -1325,6 +1352,7 @@ class LocalFavoritesManager with ChangeNotifier {
   }
 
   void close() {
+    _invalidateFolderNamesCache();
     _db.dispose();
   }
 

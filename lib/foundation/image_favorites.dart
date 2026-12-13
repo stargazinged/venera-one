@@ -223,6 +223,43 @@ class ImageFavoriteManager with ChangeNotifier {
 
   factory ImageFavoriteManager() => (_cache ??= ImageFavoriteManager._());
 
+  /// In-memory O(1) lookup set of `(id, sourceKey, eid, page, ep)` keys
+  /// to eliminate synchronous SQLite + JSON parsing on every reader page turn.
+  Set<(String, String, String, int, int)>? _favoritedKeys;
+
+  void clearCache() {
+    _favoritedKeys = null;
+  }
+
+  void _ensureFavoritedKeysLoaded() {
+    if (_favoritedKeys != null) {
+      return;
+    }
+    final keys = <(String, String, String, int, int)>{};
+    final rows = _db.select(
+      "select id, source_key, image_favorites_ep from image_favorites;",
+    );
+    for (final row in rows) {
+      final id = row["id"] as String;
+      final sourceKey = row["source_key"] as String;
+      try {
+        final eps =
+            jsonDecode(row["image_favorites_ep"] as String) as List<dynamic>;
+        for (final epData in eps) {
+          final eid = epData["eid"] as String;
+          final ep = epData["ep"] as int;
+          final favs = epData["imageFavorites"] as List<dynamic>;
+          for (final fav in favs) {
+            keys.add((id, sourceKey, eid, fav["page"] as int, ep));
+          }
+        }
+      } catch (e, stackTrace) {
+        Log.error("ImageFavoriteManager", e.toString(), stackTrace);
+      }
+    }
+    _favoritedKeys = keys;
+  }
+
   /// 检查表image_favorites是否存在, 不存在则创建
   void init() {
     _db.execute("CREATE TABLE IF NOT EXISTS image_favorites ("
@@ -239,6 +276,7 @@ class ImageFavoriteManager with ChangeNotifier {
         "other TEXT NOT NULL,"
         "PRIMARY KEY (id,source_key)"
         ");");
+    _favoritedKeys = null;
   }
 
   // 做排序和去重的操作
@@ -249,6 +287,9 @@ class ImageFavoriteManager with ChangeNotifier {
       delete from image_favorites
       where id == ? and source_key == ?;
     """, [favorite.id, favorite.sourceKey]);
+      _favoritedKeys?.removeWhere(
+        (k) => k.$1 == favorite.id && k.$2 == favorite.sourceKey,
+      );
     } else {
       // 去重章节
       List<ImageFavoritesEp> tempImageFavoritesEp = [];
@@ -305,6 +346,21 @@ class ImageFavoriteManager with ChangeNotifier {
         jsonEncode(finalImageFavoritesEp),
         jsonEncode(favorite.other)
       ]);
+      if (_favoritedKeys != null) {
+        _favoritedKeys!.removeWhere(
+          (k) => k.$1 == favorite.id && k.$2 == favorite.sourceKey,
+        );
+        for (final epData in finalImageFavoritesEp) {
+          final eid = epData["eid"] as String;
+          final ep = epData["ep"] as int;
+          final favs = epData["imageFavorites"] as List<dynamic>;
+          for (final fav in favs) {
+            _favoritedKeys!.add(
+              (favorite.id, favorite.sourceKey, eid, fav["page"] as int, ep),
+            );
+          }
+        }
+      }
     }
     if (notify) {
       notifyListeners();
@@ -312,15 +368,8 @@ class ImageFavoriteManager with ChangeNotifier {
   }
 
   bool has(String id, String sourceKey, String eid, int page, int ep) {
-    var comic = find(id, sourceKey);
-    if (comic == null) {
-      return false;
-    }
-    var epIndex = comic.imageFavoritesEp.where((e) => e.eid == eid).firstOrNull;
-    if (epIndex == null) {
-      return false;
-    }
-    return epIndex.imageFavorites.any((e) => e.page == page && e.ep == ep);
+    _ensureFavoritedKeysLoaded();
+    return _favoritedKeys!.contains((id, sourceKey, eid, page, ep));
   }
 
   List<ImageFavoritesComic> getAll([String? keyword]) {
@@ -374,8 +423,17 @@ class ImageFavoriteManager with ChangeNotifier {
       }
       comics.add(comic);
     }
-    for (var i in comics) {
-      addOrUpdateOrDelete(i, false);
+    if (comics.isNotEmpty) {
+      try {
+        runInSqliteTransaction(_db, () {
+          for (var i in comics) {
+            addOrUpdateOrDelete(i, false);
+          }
+        });
+      } catch (_) {
+        _favoritedKeys = null;
+        rethrow;
+      }
     }
     notifyListeners();
   }

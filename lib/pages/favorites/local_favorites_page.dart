@@ -108,15 +108,20 @@ class _LocalFavoritesPageState extends State<_LocalFavoritesPage> {
   }
 
   List<FavoriteItem> filterComics(List<FavoriteItem> curComics) {
+    if (readFilterSelect != "UnCompleted" && readFilterSelect != "Completed") {
+      return curComics;
+    }
+    final historyManager = HistoryManager();
     return curComics.where((comic) {
-      var history =
-          HistoryManager().find(comic.id, ComicType(comic.sourceKey.hashCode));
+      var progress = historyManager.findProgress(
+        comic.id,
+        ComicType(comic.sourceKey.hashCode),
+      );
       if (readFilterSelect == "UnCompleted") {
-        return history == null || history.page != history.maxPage;
-      } else if (readFilterSelect == "Completed") {
-        return history != null && history.page == history.maxPage;
+        return progress == null || progress.$1 != progress.$2;
+      } else {
+        return progress != null && progress.$1 == progress.$2;
       }
-      return true;
     }).toList();
   }
 

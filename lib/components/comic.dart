@@ -142,14 +142,15 @@ class ComicTile extends StatelessWidget {
         ? LocalFavoritesManager()
             .isExist(comic.id, ComicType(comic.sourceKey.hashCode))
         : false;
-    var history = appdata.settings['showHistoryStatusOnTile']
-        ? HistoryManager().find(comic.id, ComicType(comic.sourceKey.hashCode))
+    var progress = appdata.settings['showHistoryStatusOnTile']
+        ? HistoryManager()
+            .findProgress(comic.id, ComicType(comic.sourceKey.hashCode))
         : null;
-    if (history?.page == 0) {
-      history!.page = 1;
-    }
+    final historyPage =
+        progress == null ? null : (progress.$1 == 0 ? 1 : progress.$1);
+    final historyMaxPage = progress?.$2;
 
-    if (!isFavorite && history == null) {
+    if (!isFavorite && historyPage == null) {
       return child;
     }
 
@@ -180,7 +181,7 @@ class ComicTile extends StatelessWidget {
                       color: Colors.white,
                     ),
                   ),
-                if (history != null)
+                if (historyPage != null)
                   Container(
                     height: 24,
                     color: Colors.blue.toOpacity(0.9),
@@ -188,7 +189,7 @@ class ComicTile extends StatelessWidget {
                     padding: const EdgeInsets.symmetric(horizontal: 4),
                     child: CustomPaint(
                       painter:
-                          _ReadingHistoryPainter(history.page, history.maxPage),
+                          _ReadingHistoryPainter(historyPage, historyMaxPage),
                     ),
                   )
               ],
@@ -199,7 +200,7 @@ class ComicTile extends StatelessWidget {
     );
   }
 
-  Widget buildImage(BuildContext context) {
+  Widget buildImage(BuildContext context, {int? cacheWidth}) {
     var image = _findImageProvider(comic);
     if (image == null) {
       return const SizedBox();
@@ -209,15 +210,20 @@ class ComicTile extends StatelessWidget {
       fit: BoxFit.cover,
       width: double.infinity,
       height: double.infinity,
+      cacheWidth: cacheWidth,
     );
   }
 
   Widget _buildDetailedMode(BuildContext context) {
     return LayoutBuilder(builder: (context, constrains) {
       final height = constrains.maxHeight - 16;
+      final imageWidth = height * 0.68;
+      final dpr = MediaQuery.devicePixelRatioOf(context);
+      final cacheWidth =
+          imageWidth.isFinite && imageWidth > 0 ? (imageWidth * dpr).ceil() : null;
 
       Widget image = Container(
-        width: height * 0.68,
+        width: imageWidth,
         height: double.infinity,
         decoration: BoxDecoration(
           color: Theme.of(context).colorScheme.secondaryContainer,
@@ -231,7 +237,7 @@ class ComicTile extends StatelessWidget {
           ],
         ),
         clipBehavior: Clip.antiAlias,
-        child: buildImage(context),
+        child: buildImage(context, cacheWidth: cacheWidth),
       );
 
       if (heroID != null) {
@@ -280,6 +286,11 @@ class ComicTile extends StatelessWidget {
   Widget _buildBriefMode(BuildContext context) {
     return LayoutBuilder(
       builder: (context, constraints) {
+        final dpr = MediaQuery.devicePixelRatioOf(context);
+        final tileWidth = constraints.maxWidth - 12;
+        final cacheWidth = tileWidth.isFinite && tileWidth > 0
+            ? (tileWidth * dpr).ceil()
+            : null;
         Widget image = Container(
           decoration: BoxDecoration(
             color: context.colorScheme.secondaryContainer,
@@ -293,7 +304,7 @@ class ComicTile extends StatelessWidget {
             ],
           ),
           clipBehavior: Clip.antiAlias,
-          child: buildImage(context),
+          child: buildImage(context, cacheWidth: cacheWidth),
         );
 
         if (heroID != null) {
@@ -788,6 +799,9 @@ class _SliverGridComicsState extends State<SliverGridComics> {
     super.didUpdateWidget(oldWidget);
   }
 
+  bool _dirty = false;
+  bool _tickerEnabled = true;
+
   @override
   void initState() {
     for (var comic in widget.comics) {
@@ -796,17 +810,39 @@ class _SliverGridComicsState extends State<SliverGridComics> {
       }
     }
     generateHeroID();
-    HistoryManager().addListener(update);
+    HistoryManager().addListener(_onHistoryUpdate);
     super.initState();
   }
 
   @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _tickerEnabled = TickerMode.valuesOf(context).enabled;
+    if (_dirty && _tickerEnabled) {
+      _dirty = false;
+    }
+  }
+
+  @override
   void dispose() {
-    HistoryManager().removeListener(update);
+    HistoryManager().removeListener(_onHistoryUpdate);
     super.dispose();
   }
 
+  void _onHistoryUpdate() {
+    if (!mounted) return;
+    if (appdata.settings['showHistoryStatusOnTile'] != true) {
+      return;
+    }
+    if (!_tickerEnabled) {
+      _dirty = true;
+      return;
+    }
+    setState(() {});
+  }
+
   void update() {
+    if (!mounted) return;
     setState(() {
       comics.clear();
       for (var comic in widget.comics) {
@@ -1639,6 +1675,7 @@ class SimpleComicTile extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     var image = _findImageProvider(comic);
+    final cacheWidth = (98 * MediaQuery.devicePixelRatioOf(context)).ceil();
 
     Widget child = image == null
         ? const SizedBox()
@@ -1646,6 +1683,7 @@ class SimpleComicTile extends StatelessWidget {
             image: image,
             width: double.infinity,
             height: double.infinity,
+            cacheWidth: cacheWidth > 0 ? cacheWidth : null,
             fit: BoxFit.cover,
             filterQuality: FilterQuality.medium,
           );

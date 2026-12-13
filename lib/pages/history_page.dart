@@ -14,10 +14,23 @@ class HistoryPage extends StatefulWidget {
 }
 
 class _HistoryPageState extends State<HistoryPage> {
+  bool _dirty = false;
+  bool _tickerEnabled = true;
+
   @override
   void initState() {
     HistoryManager().addListener(onUpdate);
     super.initState();
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _tickerEnabled = TickerMode.valuesOf(context).enabled;
+    if (_dirty && _tickerEnabled) {
+      _dirty = false;
+      _refreshFromHistory();
+    }
   }
 
   @override
@@ -26,15 +39,25 @@ class _HistoryPageState extends State<HistoryPage> {
     super.dispose();
   }
 
-  void onUpdate() {
-    setState(() {
-      comics = HistoryManager().getAll();
-      if (multiSelectMode) {
-        selectedComics.removeWhere((comic, _) => !comics.contains(comic));
-        if (selectedComics.isEmpty) {
-          multiSelectMode = false;
-        }
+  void _refreshFromHistory() {
+    comics = HistoryManager().getAll();
+    if (multiSelectMode) {
+      selectedComics.removeWhere((comic, _) => !comics.contains(comic));
+      if (selectedComics.isEmpty) {
+        multiSelectMode = false;
       }
+    }
+  }
+
+  void onUpdate() {
+    if (!mounted) return;
+    if (!_tickerEnabled) {
+      _dirty = true;
+      return;
+    }
+    setState(() {
+      _dirty = false;
+      _refreshFromHistory();
     });
   }
 

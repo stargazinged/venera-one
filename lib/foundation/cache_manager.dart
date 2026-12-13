@@ -3,8 +3,10 @@ import 'dart:ffi';
 import 'dart:isolate';
 
 import 'package:crypto/crypto.dart';
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:sqlite3/sqlite3.dart';
 import 'package:venera/utils/io.dart';
+import 'package:venera/utils/sqlite.dart';
 
 import 'app.dart';
 
@@ -14,6 +16,12 @@ class CacheManager {
   static CacheManager? instance;
 
   late Database _db;
+
+  @visibleForTesting
+  Database get database => _db;
+
+  static const int defaultCacheDurationMs = 7 * 24 * 60 * 60 * 1000;
+  static const int refreshTtlThresholdMs = 6 * 24 * 60 * 60 * 1000;
 
   int? _currentSize;
 
@@ -53,18 +61,28 @@ class CacheManager {
     });
     // delete unmanaged files
     // Only modify the database in the main isolate to avoid deadlock
-    for (var filePath in res['unmanagedFiles'] as List<String>) {
-      var file = File(filePath);
-      if (await file.exists()) {
-        await file.delete();
+    final unmanagedFiles = res['unmanagedFiles'] as List<String>;
+    if (unmanagedFiles.isNotEmpty) {
+      final deletedEntries = <(String, String)>[];
+      for (var filePath in unmanagedFiles) {
+        var file = File(filePath);
+        if (await file.exists()) {
+          await file.delete();
+        }
+        var segments = file.uri.pathSegments;
+        var name = segments.last;
+        var dir = segments.elementAtOrNull(segments.length - 2) ?? "*";
+        deletedEntries.add((dir, name));
       }
-      var segments = file.uri.pathSegments;
-      var name = segments.last;
-      var dir = segments.elementAtOrNull(segments.length - 2) ?? "*";
-      CacheManager()._db.execute('''
-        DELETE FROM cache
-        WHERE dir = ? AND name = ?
-      ''', [dir, name]);
+      final db = CacheManager()._db;
+      runInSqliteTransaction(db, () {
+        for (var (dir, name) in deletedEntries) {
+          db.execute('''
+            DELETE FROM cache
+            WHERE dir = ? AND name = ?
+          ''', [dir, name]);
+        }
+      });
     }
     return res['totalSize'] as int;
   }
@@ -72,6 +90,7 @@ class CacheManager {
   CacheManager._create() {
     Directory(cachePath).createSync(recursive: true);
     _db = sqlite3.open('${App.dataPath}/cache.db');
+    configureSqliteDatabase(_db);
     _db.execute('''
       CREATE TABLE IF NOT EXISTS cache (
         key TEXT PRIMARY KEY NOT NULL,
@@ -152,13 +171,16 @@ class CacheManager {
       return null;
     }
     if (await file.exists()) {
-      // update time
-      var expires = now + 7 * 24 * 60 * 60 * 1000;
-      _db.execute('''
-        UPDATE cache
-        SET expires = ?
-        WHERE key = ?
-      ''', [expires, key]);
+      // Only refresh expiration when remaining TTL < 6 days to avoid
+      // synchronous SQLite writes on every cache hit.
+      if (expires - now < refreshTtlThresholdMs) {
+        var newExpires = now + defaultCacheDurationMs;
+        _db.execute('''
+          UPDATE cache
+          SET expires = ?
+          WHERE key = ?
+        ''', [newExpires, key]);
+      }
       return file;
     } else {
       _db.execute('''
@@ -188,10 +210,11 @@ class CacheManager {
     }
     _isChecking = true;
     try {
+      final now = DateTime.now().millisecondsSinceEpoch;
       var res = _db.select('''
         SELECT * FROM cache
         WHERE expires < ?
-      ''', [DateTime.now().millisecondsSinceEpoch]);
+      ''', [now]);
       for (var row in res) {
         var dir = row[1] as String;
         var name = row[2] as String;
@@ -208,7 +231,7 @@ class CacheManager {
         _db.execute('''
         DELETE FROM cache
         WHERE expires < ?
-      ''', [DateTime.now().millisecondsSinceEpoch]);
+      ''', [now]);
       }
 
       while (_currentSize != null && _currentSize! > _limitSize) {
@@ -225,6 +248,7 @@ class CacheManager {
           _currentSize = 0;
           break;
         }
+        final keysToDelete = <String>[];
         for (var row in res) {
           var key = row[0] as String;
           var dir = row[1] as String;
@@ -233,10 +257,7 @@ class CacheManager {
           if (await file.exists()) {
             var size = await file.length();
             await file.delete();
-            _db.execute('''
-              DELETE FROM cache
-              WHERE key = ?
-            ''', [key]);
+            keysToDelete.add(key);
             if (_currentSize != null) {
               _currentSize = _currentSize! > size ? _currentSize! - size : 0;
               if (_currentSize! <= _limitSize) {
@@ -244,11 +265,18 @@ class CacheManager {
               }
             }
           } else {
-            _db.execute('''
-              DELETE FROM cache
-              WHERE key = ?
-            ''', [key]);
+            keysToDelete.add(key);
           }
+        }
+        if (keysToDelete.isNotEmpty) {
+          runInSqliteTransaction(_db, () {
+            for (var key in keysToDelete) {
+              _db.execute('''
+                DELETE FROM cache
+                WHERE key = ?
+              ''', [key]);
+            }
+          });
         }
       }
     } finally {

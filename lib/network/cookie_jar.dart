@@ -1,13 +1,20 @@
 import 'dart:io';
 
 import 'package:dio/dio.dart';
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:path_provider/path_provider.dart';
 import 'package:sqlite3/sqlite3.dart';
 import 'package:venera/foundation/log.dart';
 import 'package:venera/utils/ext.dart';
+import 'package:venera/utils/sqlite.dart';
 
 class CookieJarSql {
   late Database _db;
+
+  @visibleForTesting
+  Database get database => _db;
+
+  void checkpoint() => checkpointSqliteDatabase(_db);
 
   final String path;
 
@@ -17,6 +24,7 @@ class CookieJarSql {
 
   void init() {
     _db = sqlite3.open(path);
+    configureSqliteDatabase(_db);
     _db.execute('''
       CREATE TABLE IF NOT EXISTS cookies (
         name TEXT NOT NULL,
@@ -35,35 +43,44 @@ class CookieJarSql {
   }
 
   void saveFromResponse(Uri uri, List<Cookie> cookies) {
-    var current = loadForRequest(uri);
-    for (var cookie in cookies) {
-      var currentCookie = current.firstWhereOrNull((element) =>
-          element.name == cookie.name &&
-          (cookie.path == null || cookie.path!.startsWith(element.path!)));
-      if (currentCookie != null) {
-        cookie.domain = currentCookie.domain;
-      }
-      _db.execute('''
-        INSERT OR REPLACE INTO cookies (name, value, domain, path, expires, secure, httpOnly)
-        VALUES (?, ?, ?, ?, ?, ?, ?);
-      ''', [
-        cookie.name,
-        cookie.value,
-        cookie.domain ?? uri.host,
-        cookie.path ?? "/",
-        cookie.expires?.millisecondsSinceEpoch,
-        cookie.secure ? 1 : 0,
-        cookie.httpOnly ? 1 : 0
-      ]);
+    if (cookies.isEmpty) {
+      return;
     }
+    var current = loadForRequest(uri);
+    runInSqliteTransaction(_db, () {
+      for (var cookie in cookies) {
+        var currentCookie = current.firstWhereOrNull((element) =>
+            element.name == cookie.name &&
+            (cookie.path == null || cookie.path!.startsWith(element.path!)));
+        if (currentCookie != null) {
+          cookie.domain = currentCookie.domain;
+        }
+        _db.execute('''
+          INSERT OR REPLACE INTO cookies (name, value, domain, path, expires, secure, httpOnly)
+          VALUES (?, ?, ?, ?, ?, ?, ?);
+        ''', [
+          cookie.name,
+          cookie.value,
+          cookie.domain ?? uri.host,
+          cookie.path ?? "/",
+          cookie.expires?.millisecondsSinceEpoch,
+          cookie.secure ? 1 : 0,
+          cookie.httpOnly ? 1 : 0
+        ]);
+      }
+    });
   }
 
-  List<Cookie> _loadWithDomain(String domain) {
+  List<Cookie> _loadWithDomains(List<String> domains) {
+    if (domains.isEmpty) {
+      return [];
+    }
+    final placeholders = List.filled(domains.length, '?').join(', ');
     var rows = _db.select('''
       SELECT name, value, domain, path, expires, secure, httpOnly
       FROM cookies
-      WHERE domain = ?;
-    ''', [domain]);
+      WHERE domain IN ($placeholders);
+    ''', domains);
 
     return rows
         .map((row) => Cookie(
@@ -92,26 +109,31 @@ class CookieJarSql {
   List<Cookie> loadForRequest(Uri uri) {
     // if uri.host is example.example.com, acceptedDomains will be [".example.example.com", ".example.com", "example.com"]
     var acceptedDomains = _getAcceptedDomains(uri.host);
-
-    var cookies = <Cookie>[];
-    for (var domain in acceptedDomains) {
-      cookies.addAll(_loadWithDomain(domain));
-    }
+    var cookies = _loadWithDomains(acceptedDomains);
 
     // check expires
-    var expires = cookies.where((cookie) =>
-        cookie.expires != null && cookie.expires!.isBefore(DateTime.now()));
-    for (var cookie in expires) {
-      _db.execute('''
-        DELETE FROM cookies
-        WHERE name = ? AND domain = ? AND path = ?;
-      ''', [cookie.name, cookie.domain, cookie.path]);
+    final now = DateTime.now();
+    final expired = <Cookie>[];
+    final valid = <Cookie>[];
+    for (var cookie in cookies) {
+      if (cookie.expires != null && cookie.expires!.isBefore(now)) {
+        expired.add(cookie);
+      } else if (_checkPathMatch(uri, cookie.path)) {
+        valid.add(cookie);
+      }
+    }
+    if (expired.isNotEmpty) {
+      runInSqliteTransaction(_db, () {
+        for (var cookie in expired) {
+          _db.execute('''
+            DELETE FROM cookies
+            WHERE name = ? AND domain = ? AND path = ?;
+          ''', [cookie.name, cookie.domain, cookie.path]);
+        }
+      });
     }
 
-    return cookies
-        .where((element) =>
-            !expires.contains(element) && _checkPathMatch(uri, element.path))
-        .toList();
+    return valid;
   }
 
   bool _checkPathMatch(Uri uri, String? cookiePath) {
@@ -135,6 +157,9 @@ class CookieJarSql {
   }
 
   void saveFromResponseCookieHeader(Uri uri, List<String> cookieHeader) {
+    if (cookieHeader.isEmpty) {
+      return;
+    }
     var cookies = <Cookie>[];
     for (var header in cookieHeader) {
       try{
@@ -168,22 +193,26 @@ class CookieJarSql {
 
   void delete(Uri uri, String name) {
     var acceptedDomains = _getAcceptedDomains(uri.host);
-    for (var domain in acceptedDomains) {
-      _db.execute('''
-        DELETE FROM cookies
-        WHERE name = ? AND domain = ? AND path = ?;
-      ''', [name, domain, uri.path]);
+    if (acceptedDomains.isEmpty) {
+      return;
     }
+    final placeholders = List.filled(acceptedDomains.length, '?').join(', ');
+    _db.execute('''
+      DELETE FROM cookies
+      WHERE name = ? AND domain IN ($placeholders) AND path = ?;
+    ''', [name, ...acceptedDomains, uri.path]);
   }
 
   void deleteUri(Uri uri) {
     var acceptedDomains = _getAcceptedDomains(uri.host);
-    for (var domain in acceptedDomains) {
-      _db.execute('''
-        DELETE FROM cookies
-        WHERE domain = ?;
-      ''', [domain]);
+    if (acceptedDomains.isEmpty) {
+      return;
     }
+    final placeholders = List.filled(acceptedDomains.length, '?').join(', ');
+    _db.execute('''
+      DELETE FROM cookies
+      WHERE domain IN ($placeholders);
+    ''', acceptedDomains);
   }
 
   void deleteAll() {

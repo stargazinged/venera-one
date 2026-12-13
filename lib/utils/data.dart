@@ -24,6 +24,12 @@ Future<File> exportAppData([bool sync = true]) async {
   if (await cacheFile.exists()) {
     await cacheFile.delete();
   }
+  // Flush WAL frames into the main DB files before zipping them.
+  if (HistoryManager().isInitialized) {
+    HistoryManager().checkpoint();
+  }
+  LocalFavoritesManager().checkpoint();
+  SingleInstanceCookieJar.instance?.checkpoint();
   await Isolate.run(() {
     var zipFile = ZipFile.open(cacheFilePath);
     var historyFile = FilePath.join(dataPath, "history.db");
@@ -55,6 +61,12 @@ Future<void> _replaceFileSafely(File source, String targetPath) async {
   final targetFile = File(targetPath);
   if (await targetFile.exists()) {
     await targetFile.delete();
+  }
+  for (final suffix in const ['-wal', '-shm']) {
+    final sidecar = File('$targetPath$suffix');
+    if (await sidecar.exists()) {
+      await sidecar.delete();
+    }
   }
   await tmpFile.rename(targetPath);
 }

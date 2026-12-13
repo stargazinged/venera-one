@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:isolate';
 
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart' show ChangeNotifier;
 import 'package:flutter_saf/flutter_saf.dart';
@@ -13,6 +14,7 @@ import 'package:venera/foundation/log.dart';
 import 'package:venera/network/download.dart';
 import 'package:venera/pages/reader/reader.dart';
 import 'package:venera/utils/io.dart';
+import 'package:venera/utils/sqlite.dart';
 
 import 'app.dart';
 import 'history.dart';
@@ -178,6 +180,9 @@ class LocalManager with ChangeNotifier {
 
   late Database _db;
 
+  @visibleForTesting
+  Database get database => _db;
+
   /// path to the directory where all the comics are stored
   late String path;
 
@@ -327,6 +332,7 @@ class LocalManager with ChangeNotifier {
 
   Future<void> init() async {
     _db = sqlite3.open('${App.dataPath}/local.db');
+    configureSqliteDatabase(_db);
     _db.execute('''
       CREATE TABLE IF NOT EXISTS comics (
         id TEXT NOT NULL,
