@@ -3,9 +3,10 @@ import FlutterMacOS
 
 @main
 class AppDelegate: FlutterAppDelegate {
-  var flutterResult: FlutterResult?
-  /// Currently held security-scoped URLs (app-scoped bookmarks + open-panel access).
-  private var securedURLs: [URL] = []
+  /// Active security-scoped URL for the persisted local comics directory bookmark.
+  private var localPathSecuredURL: URL?
+  /// Active transient security-scoped URLs opened via NSOpenPanel (keyed by standardized path).
+  private var transientSecuredURLs: [String: URL] = [:]
   private static let localPathBookmarkKey = "venera.localPathBookmark"
 
   override func applicationDidFinishLaunching(_ notification: Notification) {
@@ -19,14 +20,21 @@ class AppDelegate: FlutterAppDelegate {
         switch call.method {
         case "getProxy":
             if let proxySettings = CFNetworkCopySystemProxySettings()?.takeUnretainedValue() as NSDictionary? {
-                if let httpProxy = proxySettings[kCFNetworkProxiesHTTPProxy] as? String,
-                   let httpPort = proxySettings[kCFNetworkProxiesHTTPPort] as? Int {
-                    let proxyConfig = "\(httpProxy):\(httpPort)"
-                    result(proxyConfig)
-                } else if let socksProxy = proxySettings[kCFNetworkProxiesSOCKSProxy] as? String,
-                          let socksPort = proxySettings[kCFNetworkProxiesSOCKSPort] as? Int {
-                    let proxyConfig = "\(socksProxy):\(socksPort)"
-                    result(proxyConfig)
+                if (proxySettings[kCFNetworkProxiesHTTPEnable] as? NSNumber)?.intValue == 1,
+                   let httpProxy = proxySettings[kCFNetworkProxiesHTTPProxy] as? String,
+                   !httpProxy.isEmpty,
+                   let httpPort = proxySettings[kCFNetworkProxiesHTTPPort] as? NSNumber {
+                    result("\(httpProxy):\(httpPort.intValue)")
+                } else if (proxySettings[kCFNetworkProxiesHTTPSEnable] as? NSNumber)?.intValue == 1,
+                          let httpsProxy = proxySettings[kCFNetworkProxiesHTTPSProxy] as? String,
+                          !httpsProxy.isEmpty,
+                          let httpsPort = proxySettings[kCFNetworkProxiesHTTPSPort] as? NSNumber {
+                    result("\(httpsProxy):\(httpsPort.intValue)")
+                } else if (proxySettings[kCFNetworkProxiesSOCKSEnable] as? NSNumber)?.intValue == 1,
+                          let socksProxy = proxySettings[kCFNetworkProxiesSOCKSProxy] as? String,
+                          !socksProxy.isEmpty,
+                          let socksPort = proxySettings[kCFNetworkProxiesSOCKSPort] as? NSNumber {
+                    result("socks5://\(socksProxy):\(socksPort.intValue)")
                 } else {
                     result("")
                 }
@@ -34,11 +42,13 @@ class AppDelegate: FlutterAppDelegate {
                 result("")
             }
         case "getDirectoryPath":
-          self.flutterResult = result
-          self.getDirectoryPath()
+          self.getDirectoryPath(result: result)
         case "stopAccessingSecurityScopedResource":
-          // Keep app-scoped bookmark access for the whole session.
-          // Only release transient open-panel access that is not bookmarked.
+          if let path = call.arguments as? String {
+            self.stopAccessingTransientResource(path: path)
+          } else {
+            self.stopAllTransientResources()
+          }
           result(nil)
         case "saveLocalPathBookmark":
           guard let path = call.arguments as? String else {
@@ -82,40 +92,84 @@ class AppDelegate: FlutterAppDelegate {
       }
     }
 
-  func getDirectoryPath() {
+  func getDirectoryPath(result flutterResult: @escaping FlutterResult) {
       let openPanel = NSOpenPanel()
       openPanel.canChooseDirectories = true
       openPanel.canChooseFiles = false
       openPanel.allowsMultipleSelection = false
 
-      openPanel.begin { (result) in
-          if result == .OK {
+      openPanel.begin { [weak self] (response) in
+          guard let self = self else {
+              flutterResult(nil)
+              return
+          }
+          if response == .OK {
               guard let url = openPanel.urls.first else {
-                  self.flutterResult?(nil)
+                  flutterResult(nil)
                   return
               }
               if !url.startAccessingSecurityScopedResource() {
-                  self.flutterResult?(nil)
+                  flutterResult(nil)
                   return
               }
-              self.securedURLs.append(url)
-              // Persist so next launch can access the same path under sandbox.
-              _ = self.saveLocalPathBookmark(url: url)
-              self.flutterResult?(url.path)
+              let key = url.standardizedFileURL.path
+              if let previous = self.transientSecuredURLs.removeValue(forKey: key) {
+                  previous.stopAccessingSecurityScopedResource()
+              }
+              self.transientSecuredURLs[key] = url
+              flutterResult(url.path)
           } else {
-              self.flutterResult?(nil)
+              flutterResult(nil)
           }
       }
   }
 
-  @discardableResult
-  private func saveLocalPathBookmark(path: String) -> Bool {
-      let url = URL(fileURLWithPath: path, isDirectory: true)
-      return saveLocalPathBookmark(url: url)
+  private func stopAccessingTransientResource(path: String) {
+      let key = URL(fileURLWithPath: path).standardizedFileURL.path
+      if let url = transientSecuredURLs.removeValue(forKey: key) {
+          url.stopAccessingSecurityScopedResource()
+      }
+  }
+
+  private func stopAllTransientResources() {
+      for url in transientSecuredURLs.values {
+          url.stopAccessingSecurityScopedResource()
+      }
+      transientSecuredURLs.removeAll()
   }
 
   @discardableResult
-  private func saveLocalPathBookmark(url: URL) -> Bool {
+  private func saveLocalPathBookmark(path: String) -> Bool {
+      let key = URL(fileURLWithPath: path, isDirectory: true).standardizedFileURL.path
+      let transientURL = transientSecuredURLs.removeValue(forKey: key)
+      let url = transientURL ?? URL(fileURLWithPath: path, isDirectory: true)
+      if !saveBookmarkData(for: url) {
+          if let transientURL = transientURL {
+              transientSecuredURLs[key] = transientURL
+          }
+          return false
+      }
+      if let previous = localPathSecuredURL {
+          if previous.standardizedFileURL.path != key {
+              previous.stopAccessingSecurityScopedResource()
+              localPathSecuredURL = nil
+          } else if transientURL != nil {
+              previous.stopAccessingSecurityScopedResource()
+              localPathSecuredURL = nil
+          }
+      }
+      if let transientURL = transientURL {
+          localPathSecuredURL = transientURL
+      } else if localPathSecuredURL == nil {
+          if url.startAccessingSecurityScopedResource() {
+              localPathSecuredURL = url
+          }
+      }
+      return true
+  }
+
+  @discardableResult
+  private func saveBookmarkData(for url: URL) -> Bool {
       do {
           let data = try url.bookmarkData(
               options: [.withSecurityScope],
@@ -145,13 +199,23 @@ class AppDelegate: FlutterAppDelegate {
               relativeTo: nil,
               bookmarkDataIsStale: &isStale
           )
+          let key = url.standardizedFileURL.path
+          if let existing = localPathSecuredURL,
+             existing.standardizedFileURL.path == key,
+             !isStale {
+              return existing.path
+          }
           if !url.startAccessingSecurityScopedResource() {
               NSLog("venera: startAccessingSecurityScopedResource failed for \(url.path)")
               return nil
           }
-          securedURLs.append(url)
+          localPathSecuredURL?.stopAccessingSecurityScopedResource()
+          localPathSecuredURL = url
+          if let transient = transientSecuredURLs.removeValue(forKey: key) {
+              transient.stopAccessingSecurityScopedResource()
+          }
           if isStale {
-              _ = saveLocalPathBookmark(url: url)
+              _ = saveBookmarkData(for: url)
           }
           return url.path
       } catch {
@@ -161,11 +225,16 @@ class AppDelegate: FlutterAppDelegate {
   }
 
   private func clearLocalPathBookmark() {
-      for url in securedURLs {
-          url.stopAccessingSecurityScopedResource()
-      }
-      securedURLs.removeAll()
+      localPathSecuredURL?.stopAccessingSecurityScopedResource()
+      localPathSecuredURL = nil
       UserDefaults.standard.removeObject(forKey: Self.localPathBookmarkKey)
+  }
+
+  override func applicationWillTerminate(_ notification: Notification) {
+      localPathSecuredURL?.stopAccessingSecurityScopedResource()
+      localPathSecuredURL = nil
+      stopAllTransientResources()
+      super.applicationWillTerminate(notification)
   }
 
   override func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {

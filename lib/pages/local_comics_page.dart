@@ -37,6 +37,7 @@ class _LocalComicsPageState extends State<LocalComicsPage> {
   Map<LocalComic, bool> selectedComics = {};
 
   void update() {
+    if (!mounted) return;
     if (keyword.isEmpty) {
       setState(() {
         comics = LocalManager().getComics(sortType);
@@ -64,17 +65,18 @@ class _LocalComicsPageState extends State<LocalComicsPage> {
   }
 
   void sort() {
+    var selectedSortType = sortType;
     showDialog(
       context: context,
       builder: (context) {
-        return StatefulBuilder(builder: (context, setState) {
+        return StatefulBuilder(builder: (context, setDialogState) {
           return ContentDialog(
             title: "Sort".tl,
             content: RadioGroup<LocalSortType>(
-              groupValue: sortType,
+              groupValue: selectedSortType,
               onChanged: (v) {
-                setState(() {
-                  sortType = v ?? sortType;
+                setDialogState(() {
+                  selectedSortType = v ?? selectedSortType;
                 });
               },
               child: Column(
@@ -97,10 +99,17 @@ class _LocalComicsPageState extends State<LocalComicsPage> {
             actions: [
               FilledButton(
                 onPressed: () {
-                  appdata.implicitData["local_sort"] = sortType.value;
+                  appdata.implicitData["local_sort"] = selectedSortType.value;
                   appdata.writeImplicitData();
                   Navigator.pop(context);
-                  update();
+                  if (mounted) {
+                    setState(() {
+                      sortType = selectedSortType;
+                      comics = keyword.isEmpty
+                          ? LocalManager().getComics(sortType)
+                          : LocalManager().search(keyword);
+                    });
+                  }
                 },
                 child: Text("Confirm".tl),
               ),
@@ -118,7 +127,7 @@ class _LocalComicsPageState extends State<LocalComicsPage> {
         text: "Delete".tl,
         onClick: () {
           deleteComics(selectedComics.keys.toList()).then((value) {
-            if (value) {
+            if (value && mounted) {
               setState(() {
                 multiSelectMode = false;
                 selectedComics.clear();
@@ -273,7 +282,7 @@ class _LocalComicsPageState extends State<LocalComicsPage> {
                       setState(() {
                         searchMode = false;
                         keyword = "";
-                        update();
+                        comics = LocalManager().getComics(sortType);
                       });
                     }
                   },
@@ -336,7 +345,7 @@ class _LocalComicsPageState extends State<LocalComicsPage> {
                   text: "Delete".tl,
                   onClick: () {
                     deleteComics([c as LocalComic]).then((value) {
-                      if (value && multiSelectMode) {
+                      if (value && multiSelectMode && mounted) {
                         setState(() {
                           multiSelectMode = false;
                           selectedComics.clear();
@@ -366,7 +375,7 @@ class _LocalComicsPageState extends State<LocalComicsPage> {
           setState(() {
             searchMode = false;
             keyword = "";
-            update();
+            comics = LocalManager().getComics(sortType);
           });
         }
       },

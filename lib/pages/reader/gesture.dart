@@ -26,6 +26,8 @@ class _ReaderGestureDetectorState extends AutomaticGlobalState<_ReaderGestureDet
 
   late _ReaderState reader;
 
+  _ReaderScaffoldState? _scaffold;
+
   bool ignoreNextTag = false;
 
   void ignoreNextTap() {
@@ -44,8 +46,19 @@ class _ReaderGestureDetectorState extends AutomaticGlobalState<_ReaderGestureDet
         onSecondaryTapUp(details.globalPosition);
       };
     super.initState();
-    context.readerScaffold._gestureDetectorState = this;
+    _scaffold = context.readerScaffold;
+    _scaffold!._gestureDetectorState = this;
     reader = context.reader;
+  }
+
+  @override
+  void dispose() {
+    _tapGestureRecognizer.dispose();
+    _dragListeners.clear();
+    if (_scaffold?._gestureDetectorState == this) {
+      _scaffold!._gestureDetectorState = null;
+    }
+    super.dispose();
   }
 
   @override
@@ -72,6 +85,7 @@ class _ReaderGestureDetectorState extends AutomaticGlobalState<_ReaderGestureDet
           _dragInProgress = false;
         }
         Future.delayed(_kLongPressMinTime, () {
+          if (!mounted) return;
           if (_lastTapPointer == event.pointer && fingers == 1) {
             if (_lastTapMoveDistance!.distanceSquared < 20.0 * 20.0) {
               onLongPressedDown(event.position);
@@ -233,6 +247,7 @@ class _ReaderGestureDetectorState extends AutomaticGlobalState<_ReaderGestureDet
     }
     _previousEvent = event;
     Future.delayed(_kDoubleTapMaxTime, () {
+      if (!mounted) return;
       if (_previousEvent == event) {
         onTap(location);
         _previousEvent = null;
@@ -241,7 +256,8 @@ class _ReaderGestureDetectorState extends AutomaticGlobalState<_ReaderGestureDet
   }
 
   void onTap(Offset location) {
-    if (reader._imageViewController!.handleOnTap(location)) {
+    if (!mounted) return;
+    if (reader._imageViewController?.handleOnTap(location) == true) {
       return;
     } else if (context.readerScaffold.isOpen) {
       context.readerScaffold.openOrClose();
@@ -386,7 +402,9 @@ class _ReaderGestureDetectorState extends AutomaticGlobalState<_ReaderGestureDet
 
   void copyImage(Offset location) async {
     var controller = reader._imageViewController;
-    var image = await controller!.getImageByOffset(location);
+    if (controller == null) return;
+    var image = await controller.getImageByOffset(location);
+    if (!mounted) return;
     if (image != null) {
       writeImageToClipboard(image);
     } else {
@@ -396,7 +414,9 @@ class _ReaderGestureDetectorState extends AutomaticGlobalState<_ReaderGestureDet
 
   void saveImage(Offset location) async {
     var controller = reader._imageViewController;
-    var image = await controller!.getImageByOffset(location);
+    if (controller == null) return;
+    var image = await controller.getImageByOffset(location);
+    if (!mounted) return;
     if (image != null) {
       var filetype = detectFileType(image);
       saveFile(filename: "image${filetype.ext}", data: image);

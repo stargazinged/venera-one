@@ -71,6 +71,8 @@ String? validateFolderName(String newFolderName) {
     return "Folder name cannot be empty".tl;
   } else if (newFolderName.length > 50) {
     return "Folder name is too long".tl;
+  } else if (!LocalFavoritesManager.isValidFolderName(newFolderName)) {
+    return "Invalid folder name".tl;
   } else if (folders.contains(newFolderName)) {
     return "Folder already exists".tl;
   }

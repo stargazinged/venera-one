@@ -45,7 +45,7 @@ class CachedImageProvider
     try {
       if(url.startsWith("file://")) {
         var file = File(url.substring(7));
-        return file.readAsBytes();
+        return await file.readAsBytes();
       }
       await for (var progress in ImageDownloader.loadThumbnail(url, sourceKey, cid)) {
         checkStop();
@@ -89,4 +89,9 @@ class CachedImageProvider
 
   @override
   String get key => url + (sourceKey ?? "") + (cid ?? "");
+
+  @override
+  String? get diskCacheKey => url.startsWith("file://")
+      ? null
+      : ImageDownloader.thumbnailCacheKey(url, sourceKey, cid);
 }

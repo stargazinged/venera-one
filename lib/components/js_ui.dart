@@ -8,6 +8,13 @@ import 'package:venera/foundation/js_engine.dart';
 
 import 'components.dart';
 
+bool isAllowedExternalUrl(String rawUrl) {
+  final uri = Uri.tryParse(rawUrl.trim());
+  if (uri == null) return false;
+  final scheme = uri.scheme.toLowerCase();
+  return (scheme == 'http' || scheme == 'https') && uri.host.isNotEmpty;
+}
+
 mixin class JsUiApi {
   final Map<int, LoadingDialogController> _loadingDialogControllers = {};
 
@@ -21,9 +28,9 @@ mixin class JsUiApi {
       case 'showDialog':
         return _showDialog(message);
       case 'launchUrl':
-        var url = message['url'];
-        if (url.toString().isNotEmpty) {
-          launchUrlString(url.toString());
+        var url = message['url']?.toString().trim() ?? '';
+        if (isAllowedExternalUrl(url)) {
+          launchUrlString(url);
         }
       case 'showLoading':
         var onCancel = message['onCancel'];

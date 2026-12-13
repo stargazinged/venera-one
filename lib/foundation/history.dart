@@ -189,11 +189,11 @@ class HistoryManager with ChangeNotifier {
 
   int get length => _db.select("select count(*) from history;").first[0] as int;
 
-  /// Cache of history ids. Improve the performance of find operation.
-  Map<String, bool>? _cachedHistoryIds;
+  /// Cache of history (id, type) keys. Improve the performance of find operation.
+  Map<(String, int), bool>? _cachedHistoryIds;
 
   /// Cache records recently modified by the app. Improve the performance of listeners.
-  final cachedHistories = <String, History>{};
+  final cachedHistories = <(String, int), History>{};
 
   bool isInitialized = false;
 
@@ -223,6 +223,10 @@ class HistoryManager with ChangeNotifier {
     if (!columns.any((element) => element["name"] == "chapter_group")) {
       _db.execute("alter table history add column chapter_group int;");
     }
+
+    _db.execute("""
+      create index if not exists idx_history_time on history (time DESC);
+    """);
 
     notifyListeners();
     ImageFavoriteManager().init();
@@ -262,14 +266,18 @@ class HistoryManager with ChangeNotifier {
     }
 
     _haveAsyncTask = true;
-    await _addHistoryAsync(_db.handle.address, newItem);
-    _haveAsyncTask = false;
+    try {
+      await _addHistoryAsync(_db.handle.address, newItem);
+    } finally {
+      _haveAsyncTask = false;
+    }
+    final cacheKey = (newItem.id, newItem.type.value);
     if (_cachedHistoryIds == null) {
       updateCache();
     } else {
-      _cachedHistoryIds![newItem.id] = true;
+      _cachedHistoryIds![cacheKey] = true;
     }
-    cachedHistories[newItem.id] = newItem;
+    cachedHistories[cacheKey] = newItem;
     if (cachedHistories.length > 10) {
       cachedHistories.remove(cachedHistories.keys.first);
     }
@@ -293,12 +301,13 @@ class HistoryManager with ChangeNotifier {
       newItem.maxPage,
       newItem.group
     ]);
+    final cacheKey = (newItem.id, newItem.type.value);
     if (_cachedHistoryIds == null) {
       updateCache();
     } else {
-      _cachedHistoryIds![newItem.id] = true;
+      _cachedHistoryIds![cacheKey] = true;
     }
-    cachedHistories[newItem.id] = newItem;
+    cachedHistories[cacheKey] = newItem;
     if (cachedHistories.length > 10) {
       cachedHistories.remove(cachedHistories.keys.first);
     }
@@ -348,10 +357,11 @@ void clearUnfavoritedHistory() {
   void updateCache() {
     _cachedHistoryIds = {};
     var res = _db.select("""
-        select id from history;
+        select id, type from history;
       """);
     for (var element in res) {
-      _cachedHistoryIds![element["id"] as String] = true;
+      _cachedHistoryIds![(element["id"] as String, element["type"] as int)] =
+          true;
     }
     for (var key in cachedHistories.keys.toList()) {
       if (!_cachedHistoryIds!.containsKey(key)) {
@@ -364,11 +374,12 @@ void clearUnfavoritedHistory() {
     if (_cachedHistoryIds == null) {
       updateCache();
     }
-    if (!_cachedHistoryIds!.containsKey(id)) {
+    final cacheKey = (id, type.value);
+    if (!_cachedHistoryIds!.containsKey(cacheKey)) {
       return null;
     }
-    if (cachedHistories.containsKey(id)) {
-      return cachedHistories[id];
+    if (cachedHistories.containsKey(cacheKey)) {
+      return cachedHistories[cacheKey];
     }
 
     var res = _db.select("""

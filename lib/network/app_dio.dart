@@ -149,15 +149,18 @@ class AppDio with DioMixin {
     ProgressCallback? onSendProgress,
     ProgressCallback? onReceiveProgress,
   }) async {
-    if (options?.headers?['prevent-parallel'] == 'true') {
+    final preventParallel = options?.headers?['prevent-parallel'] == 'true';
+    var lockAcquired = false;
+    if (preventParallel) {
       while (_requests.containsKey(path)) {
         await Future.delayed(const Duration(milliseconds: 20));
       }
       _requests[path] = true;
+      lockAcquired = true;
       options!.headers!.remove('prevent-parallel');
     }
     try {
-      return super.request<T>(
+      return await super.request<T>(
         path,
         data: data,
         queryParameters: queryParameters,
@@ -167,7 +170,7 @@ class AppDio with DioMixin {
         onReceiveProgress: onReceiveProgress,
       );
     } finally {
-      if (_requests.containsKey(path)) {
+      if (lockAcquired) {
         _requests.remove(path);
       }
     }
@@ -175,9 +178,27 @@ class AppDio with DioMixin {
 }
 
 class RHttpAdapter implements HttpClientAdapter {
-  Future<rhttp.ClientSettings> get settings async {
-    var proxy = await getProxy();
+  static String? _cachedSignature;
+  static Future<rhttp.RhttpClient>? _cachedClientFuture;
 
+  static String _buildSignature({
+    required String? proxy,
+    required bool sni,
+    required bool verifyCertificates,
+    required Map<String, List<String>> overrides,
+  }) {
+    final sortedKeys = overrides.keys.toList()..sort();
+    final dnsPart =
+        sortedKeys.map((k) => '$k=${overrides[k]!.join(",")}').join(';');
+    return '$proxy|$sni|$verifyCertificates|$dnsPart';
+  }
+
+  static rhttp.ClientSettings _buildClientSettings({
+    required String? proxy,
+    required bool sni,
+    required bool verifyCertificates,
+    required Map<String, List<String>> overrides,
+  }) {
     return rhttp.ClientSettings(
       proxySettings: proxy == null
           ? const rhttp.ProxySettings.noProxy()
@@ -189,16 +210,59 @@ class RHttpAdapter implements HttpClientAdapter {
         keepAlivePing: Duration(seconds: 30),
       ),
       throwOnStatusCode: false,
-      dnsSettings: rhttp.DnsSettings.static(overrides: _getOverrides()),
+      dnsSettings: rhttp.DnsSettings.static(overrides: overrides),
       tlsSettings: rhttp.TlsSettings(
-        sni: appdata.settings['sni'] != false,
-        verifyCertificates: appdata.settings['ignoreBadCertificate'] != true,
+        sni: sni,
+        verifyCertificates: verifyCertificates,
       ),
     );
   }
 
+  Future<rhttp.ClientSettings> get settings async {
+    var proxy = await getProxy();
+    return _buildClientSettings(
+      proxy: proxy,
+      sni: appdata.settings['sni'] != false,
+      verifyCertificates: appdata.settings['ignoreBadCertificate'] != true,
+      overrides: _getOverrides(),
+    );
+  }
+
+  Future<rhttp.RhttpClient> _getClient() async {
+    final proxy = await getProxy();
+    final sni = appdata.settings['sni'] != false;
+    final verifyCertificates = appdata.settings['ignoreBadCertificate'] != true;
+    final overrides = _getOverrides();
+    final signature = _buildSignature(
+      proxy: proxy,
+      sni: sni,
+      verifyCertificates: verifyCertificates,
+      overrides: overrides,
+    );
+    if (_cachedClientFuture != null && _cachedSignature == signature) {
+      return _cachedClientFuture!;
+    }
+    _cachedSignature = signature;
+    final clientSettings = _buildClientSettings(
+      proxy: proxy,
+      sni: sni,
+      verifyCertificates: verifyCertificates,
+      overrides: overrides,
+    );
+    final future = rhttp.RhttpClient.create(settings: clientSettings);
+    _cachedClientFuture = future;
+    future.catchError((Object e, StackTrace s) {
+      if (identical(_cachedClientFuture, future)) {
+        _cachedClientFuture = null;
+        _cachedSignature = null;
+      }
+      Error.throwWithStackTrace(e, s);
+    });
+    return future;
+  }
+
   static Map<String, List<String>> _getOverrides() {
-    if (!appdata.settings['enableDnsOverrides'] == true) {
+    if (appdata.settings['enableDnsOverrides'] != true) {
       return {};
     }
     var config = appdata.settings["dnsOverrides"];
@@ -227,11 +291,33 @@ class RHttpAdapter implements HttpClientAdapter {
       options.headers['User-Agent'] = "venera/v${App.version}";
     }
 
-    var res = await rhttp.Rhttp.request(
+    rhttp.CancelToken? cancelToken;
+    var isCancelled = false;
+    var requestStarted = false;
+    if (cancelFuture != null) {
+      cancelToken = rhttp.CancelToken();
+      cancelFuture.then((_) {
+        isCancelled = true;
+        if (requestStarted) {
+          cancelToken?.cancel();
+        }
+      });
+    }
+
+    final client = await _getClient();
+    if (isCancelled) {
+      throw DioException.requestCancelled(
+        requestOptions: options,
+        reason: 'Request cancelled',
+      );
+    }
+
+    requestStarted = true;
+    var res = await client.request(
       method: rhttp.HttpMethod(options.method),
       url: options.uri.toString(),
-      settings: await settings,
       expectBody: rhttp.HttpExpectBody.stream,
+      cancelToken: cancelToken,
       body: requestStream == null ? null : rhttp.HttpBody.stream(requestStream),
       headers: rhttp.HttpHeaders.rawMap(
         Map.fromEntries(

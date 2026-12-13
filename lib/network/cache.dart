@@ -114,20 +114,24 @@ class NetworkCacheManager implements Interceptor {
         statusCode: 200,
       ));
     } else if (diff < const Duration(hours: 2)) {
-      var o = options.copyWith(
-        method: "HEAD",
-      );
-      var dio = AppDio();
-      var response = await dio.fetch(o);
-      if (response.statusCode == 200 &&
-          compareHeaders(cache.responseHeaders, response.headers.map)) {
-        return handler.resolve(Response(
-          requestOptions: options,
-          data: cache.data,
-          headers: Headers.fromMap(cache.responseHeaders)
-            ..set('venera-cache', 'true'),
-          statusCode: 200,
-        ));
+      try {
+        var o = options.copyWith(
+          method: "HEAD",
+        );
+        var dio = AppDio();
+        var response = await dio.fetch(o);
+        if (response.statusCode == 200 &&
+            compareHeaders(cache.responseHeaders, response.headers.map)) {
+          return handler.resolve(Response(
+            requestOptions: options,
+            data: cache.data,
+            headers: Headers.fromMap(cache.responseHeaders)
+              ..set('venera-cache', 'true'),
+            statusCode: 200,
+          ));
+        }
+      } catch (_) {
+        // Fallback to normal GET if HEAD validation fails.
       }
     }
     removeCache(options.uri);

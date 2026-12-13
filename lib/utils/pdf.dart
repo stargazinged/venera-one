@@ -29,7 +29,11 @@ Future<void> _createPdfFromComic({
 
   void reorderFiles(List<FileSystemEntity> files) {
     files.removeWhere(
-        (element) => element is! File || element.path.startsWith('cover'));
+      (element) =>
+          element is! File ||
+          element.name.startsWith('cover.') ||
+          element.name.startsWith('.'),
+    );
     files.sort((a, b) {
       var aName = (a as File).basenameWithoutExt;
       var bName = (b as File).basenameWithoutExt;
@@ -51,7 +55,9 @@ Future<void> _createPdfFromComic({
     }
   } else {
     for (var chapter in comic.downloadedChapters) {
-      var files = Directory(FilePath.join(baseDir, chapter)).listSync();
+      var files = Directory(
+        FilePath.join(baseDir, LocalManager.getChapterDirectoryName(chapter)),
+      ).listSync();
       reorderFiles(files);
       for (var file in files) {
         images.add(file.path);
@@ -69,47 +75,61 @@ Future<void> _createPdfFromComic({
   await generator.generate();
 }
 
+class _PdfIsolateError {
+  final String message;
+
+  const _PdfIsolateError(this.message);
+}
+
 Future<Isolate> _runIsolate(
     LocalComic comic, String savePath, SendPort sendPort) {
   var localPath = LocalManager().path;
   return Isolate.spawn<SendPort>(
     (sendPort) => overrideIO(
       () async {
-        if (App.isAndroid) {
-          await SAFTaskWorker().init();
-        }
-        var receivePort = ReceivePort();
-        sendPort.send(receivePort.sendPort);
-
-        Completer<Image>? completer;
-
-        Future<Image> decodeImage(Uint8List data) async {
-          if (completer != null) {
-            throw Exception('Another image is being decoded');
+        final receivePort = ReceivePort();
+        try {
+          if (App.isAndroid) {
+            await SAFTaskWorker().init();
           }
-          sendPort.send(data);
-          completer = Completer();
-          return completer!.future;
-        }
+          sendPort.send(receivePort.sendPort);
 
-        receivePort.listen((message) {
-          if (message is Image) {
-            if (completer == null) {
-              throw Exception('No image is being decoded');
+          Completer<Image>? completer;
+
+          Future<Image> decodeImage(Uint8List data) async {
+            if (completer != null) {
+              throw Exception('Another image is being decoded');
             }
-            completer!.complete(message);
-            completer = null;
+            completer = Completer<Image>();
+            sendPort.send(data);
+            return completer!.future;
           }
-        });
 
-        await _createPdfFromComic(
-          comic: comic,
-          savePath: savePath,
-          localPath: localPath,
-          decodeImage: decodeImage,
-        );
+          receivePort.listen((message) {
+            if (message is Image) {
+              final active = completer;
+              completer = null;
+              active?.complete(message);
+            } else if (message is _PdfIsolateError) {
+              final active = completer;
+              completer = null;
+              active?.completeError(Exception(message.message));
+            }
+          });
 
-        sendPort.send(null);
+          await _createPdfFromComic(
+            comic: comic,
+            savePath: savePath,
+            localPath: localPath,
+            decodeImage: decodeImage,
+          );
+
+          sendPort.send(null);
+        } catch (e, s) {
+          sendPort.send(_PdfIsolateError('$e\n$s'));
+        } finally {
+          receivePort.close();
+        }
       },
     ),
     sendPort,
@@ -125,17 +145,36 @@ Future<File> createPdfFromComicIsolate(LocalComic comic, String savePath) async 
     if (message is SendPort) {
       sendPort = message;
     } else if (message is Uint8List) {
-      Image.decodeImage(message).then((image) {
-        sendPort!.send(image);
-      });
+      Image.decodeImage(message).then(
+        (image) {
+          sendPort?.send(image);
+        },
+        onError: (Object e, StackTrace s) {
+          sendPort?.send(_PdfIsolateError('$e\n$s'));
+        },
+      );
+    } else if (message is _PdfIsolateError) {
+      receivePort.close();
+      if (!completer.isCompleted) {
+        completer.completeError(Exception(message.message));
+      }
+      isolate?.kill();
     } else if (message == null) {
       receivePort.close();
-      completer.complete();
-      isolate!.kill();
+      if (!completer.isCompleted) {
+        completer.complete();
+      }
+      isolate?.kill();
     }
   });
-  isolate = await _runIsolate(comic, savePath, receivePort.sendPort);
-  await completer.future;
+  try {
+    isolate = await _runIsolate(comic, savePath, receivePort.sendPort);
+    await completer.future;
+  } catch (_) {
+    receivePort.close();
+    isolate?.kill();
+    rethrow;
+  }
   return File(savePath);
 }
 
@@ -339,7 +378,9 @@ class PdfGenerator {
     return Uint8List.fromList(result);
   }
 
-  List<int> _encodeUtf16be(String str) {
+  List<int> _encodeUtf16be(String str) => encodeUtf16be(str);
+
+  static List<int> encodeUtf16be(String str) {
     const unicodeReplacementCharacterCodePoint = 0xfffd;
     const unicodeByteZeroMask = 0xff;
     const unicodeByteOneMask = 0xff00;
@@ -360,7 +401,7 @@ class PdfGenerator {
       encoding.add(unit & unicodeByteZeroMask);
     }
 
-    for (final unit in str.codeUnits) {
+    for (final unit in str.runes) {
       if ((unit >= 0 && unit < unicodeUtf16ReservedLo) ||
           (unit > unicodeUtf16ReservedHi && unit <= unicodePlaneOneMax)) {
         add(unit);

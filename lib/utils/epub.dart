@@ -7,6 +7,15 @@ import 'package:venera/utils/file_type.dart';
 import 'package:venera/utils/io.dart';
 import 'package:zip_flutter/zip_flutter.dart';
 
+String escapeEpubXml(String text) {
+  return text
+      .replaceAll('&', '&amp;')
+      .replaceAll('<', '&lt;')
+      .replaceAll('>', '&gt;')
+      .replaceAll('"', '&quot;')
+      .replaceAll("'", '&apos;');
+}
+
 class EpubData {
   final String title;
 
@@ -74,9 +83,10 @@ Future<File> createEpubComic(
       images.add('images/img$imgIndex.$ext');
       var mime = FileType.fromExtension(ext).mime;
       manifestStrBuilder.writeln(
-          '        <item id="img$imgIndex" href="OEBPS/images/img$imgIndex$ext" media-type="$mime"/>');
+          '        <item id="img$imgIndex" href="OEBPS/images/img$imgIndex.$ext" media-type="$mime"/>');
       imgIndex++;
     }
+    final escapedChapter = escapeEpubXml(chapter);
     var html =
         File(FilePath.join(workingDir.path, 'OEBPS', '$chapterIndex.html'));
     html.writeAsStringSync('''
@@ -84,7 +94,7 @@ Future<File> createEpubComic(
     "http://www.w3.org/TR/xhtml11/DTD/xhtml11.dtd">
 <html xmlns="http://www.w3.org/1999/xhtml">
 <head>
-    <title>$chapter</title>
+    <title>$escapedChapter</title>
     <style type="text/css">
         img { 
             max-width: 100%;
@@ -97,7 +107,7 @@ Future<File> createEpubComic(
     </style>
 </head>
 <body>
-    <h1>$chapter</h1>
+    <h1>$escapedChapter</h1>
     <div>
 ${images.map((e) => '        <img src="$e" alt="$e"/>').join('\n')}
     </div>
@@ -123,8 +133,8 @@ ${images.map((e) => '        <img src="$e" alt="$e"/>').join('\n')}
     xmlns="http://www.idpf.org/2007/opf"
     xmlns:dc="http://purl.org/dc/elements/1.1/">
     <metadata>
-        <dc:title>${data.title}</dc:title>
-        <dc:creator>${data.author}</dc:creator>
+        <dc:title>${escapeEpubXml(data.title)}</dc:title>
+        <dc:creator>${escapeEpubXml(data.author)}</dc:creator>
         <dc:identifier id="book_id">urn:uuid:$uuid</dc:identifier>
         <meta name="cover" content="cover_image"/>
     </metadata>
@@ -146,7 +156,7 @@ ${spineStrBuilder.toString()}
     navMapStrBuilder
         .writeln('        <navPoint id="chapter$i" playOrder="$playOrder">');
     navMapStrBuilder.writeln(
-        '            <navLabel><text>${chapterNames[i]}</text></navLabel>');
+        '            <navLabel><text>${escapeEpubXml(chapterNames[i])}</text></navLabel>');
     navMapStrBuilder.writeln('            <content src="OEBPS/$i.html"/>');
     navMapStrBuilder.writeln('        </navPoint>');
     playOrder++;
@@ -163,7 +173,7 @@ ${spineStrBuilder.toString()}
         <meta name="dtb:maxPageNumber" content="0"/>
     </head>
     <docTitle>
-        <text>${data.title}</text>
+        <text>${escapeEpubXml(data.title)}</text>
     </docTitle>
     <navMap>
 ${navMapStrBuilder.toString()}

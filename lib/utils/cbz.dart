@@ -109,7 +109,7 @@ abstract class CBZ {
     }
     var files = cache.listSync().whereType<File>().toList();
     files.removeWhere((e) {
-      var ext = e.path.split('.').last;
+      var ext = e.path.split('.').last.toLowerCase();
       return !['jpg', 'jpeg', 'png', 'webp', 'gif', 'jpe'].contains(ext);
     });
     if (files.isEmpty) {
@@ -141,7 +141,9 @@ abstract class CBZ {
       FilePath.join(LocalManager().path, sanitizeFileName(metaData.title)),
     );
     dest.createSync();
-    coverFile.copyMem(FilePath.join(dest.path, 'cover.${coverFile.extension}'));
+    await coverFile.copyMem(
+      FilePath.join(dest.path, 'cover.${coverFile.extension}'),
+    );
     if (metaData.chapters == null) {
       for (var i = 0; i < files.length; i++) {
         var src = files[i];
@@ -155,18 +157,22 @@ abstract class CBZ {
       for (var chapter in metaData.chapters!) {
         chapters[chapter.title] = files.sublist(chapter.start - 1, chapter.end);
       }
-      int i = 0;
+      int chapterIndex = 0;
       cpMap = <String, String>{};
       for (var chapter in chapters.entries) {
-        cpMap[i.toString()] = chapter.key;
-        var chapterDir = Directory(FilePath.join(dest.path, i.toString()));
+        cpMap[chapterIndex.toString()] = chapter.key;
+        var chapterDir =
+            Directory(FilePath.join(dest.path, chapterIndex.toString()));
         chapterDir.createSync();
-        for (var i = 0; i < chapter.value.length; i++) {
-          var src = chapter.value[i];
+        for (var pageIndex = 0;
+            pageIndex < chapter.value.length;
+            pageIndex++) {
+          var src = chapter.value[pageIndex];
           var dst = File(FilePath.join(
-              chapterDir.path, '${i + 1}.${src.path.split('.').last}'));
+              chapterDir.path, '${pageIndex + 1}.${src.path.split('.').last}'));
           await src.copyMem(dst.path);
         }
+        chapterIndex++;
       }
     }
     var comic = LocalComic(
@@ -205,6 +211,7 @@ abstract class CBZ {
     } else {
       chapters = [];
       var allImages = <String>[];
+      var pageOffset = 0;
       for (var c in comic.downloadedChapters) {
         var chapterName = comic.chapters![c];
         var images = await LocalManager().getImages(
@@ -215,14 +222,15 @@ abstract class CBZ {
         allImages.addAll(images);
         var chapter = ComicChapter(
           title: chapterName!,
-          start: chapters.length + 1,
-          end: chapters.length + images.length,
+          start: pageOffset + 1,
+          end: pageOffset + images.length,
         );
+        pageOffset += images.length;
         chapters.add(chapter);
       }
       int i = 1;
       for (var image in allImages) {
-        var src = File(image);
+        var src = File(image.replaceFirst('file://', ''));
         var width = allImages.length.toString().length;
         var dstName =
             '${i.toString().padLeft(width, '0')}.${image.split('.').last}';

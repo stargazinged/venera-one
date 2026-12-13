@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:isolate';
 
+import 'package:path/path.dart' as p;
 import 'package:sqlite3/sqlite3.dart';
 import 'package:venera/foundation/app.dart';
 import 'package:venera/foundation/appdata.dart';
@@ -44,6 +45,20 @@ Future<File> exportAppData([bool sync = true]) async {
   return cacheFile;
 }
 
+Future<void> _replaceFileSafely(File source, String targetPath) async {
+  final tmpPath = "$targetPath.importing";
+  final tmpFile = File(tmpPath);
+  if (await tmpFile.exists()) {
+    await tmpFile.delete();
+  }
+  await source.copy(tmpPath);
+  final targetFile = File(targetPath);
+  if (await targetFile.exists()) {
+    await targetFile.delete();
+  }
+  await tmpFile.rename(targetPath);
+}
+
 Future<void> importAppData(File file, [bool checkVersion = false]) async {
   var cacheDirPath = FilePath.join(App.cachePath, 'temp_data');
   var cacheDir = Directory(cacheDirPath);
@@ -68,17 +83,25 @@ Future<void> importAppData(File file, [bool checkVersion = false]) async {
     }
     if (await historyFile.exists()) {
       HistoryManager().close();
-      File(FilePath.join(App.dataPath, "history.db")).deleteIfExistsSync();
-      historyFile.renameSync(FilePath.join(App.dataPath, "history.db"));
-      HistoryManager().init();
+      try {
+        await _replaceFileSafely(
+          historyFile,
+          FilePath.join(App.dataPath, "history.db"),
+        );
+      } finally {
+        await HistoryManager().init();
+      }
     }
     if (await localFavoriteFile.exists()) {
       LocalFavoritesManager().close();
-      File(FilePath.join(App.dataPath, "local_favorite.db"))
-          .deleteIfExistsSync();
-      localFavoriteFile
-          .renameSync(FilePath.join(App.dataPath, "local_favorite.db"));
-      LocalFavoritesManager().init();
+      try {
+        await _replaceFileSafely(
+          localFavoriteFile,
+          FilePath.join(App.dataPath, "local_favorite.db"),
+        );
+      } finally {
+        await LocalFavoritesManager().init();
+      }
     }
     if (await appdataFile.exists()) {
       var content = await appdataFile.readAsString();
@@ -87,21 +110,23 @@ Future<void> importAppData(File file, [bool checkVersion = false]) async {
     }
     if (await cookieFile.exists()) {
       SingleInstanceCookieJar.instance?.dispose();
-      File(FilePath.join(App.dataPath, "cookie.db")).deleteIfExistsSync();
-      cookieFile.renameSync(FilePath.join(App.dataPath, "cookie.db"));
-      SingleInstanceCookieJar.instance =
-          SingleInstanceCookieJar(FilePath.join(App.dataPath, "cookie.db"))
-            ..init();
+      SingleInstanceCookieJar.instance = null;
+      final cookiePath = FilePath.join(App.dataPath, "cookie.db");
+      try {
+        await _replaceFileSafely(cookieFile, cookiePath);
+      } finally {
+        SingleInstanceCookieJar.instance = SingleInstanceCookieJar(cookiePath);
+      }
     }
     var comicSourceDir = FilePath.join(cacheDirPath, "comic_source");
     if (Directory(comicSourceDir).existsSync()) {
-      Directory(FilePath.join(App.dataPath, "comic_source"))
-          .deleteIfExistsSync(recursive: true);
-      Directory(FilePath.join(App.dataPath, "comic_source")).createSync();
-      for (var file in Directory(comicSourceDir).listSync()) {
+      final targetSourceDir = FilePath.join(App.dataPath, "comic_source");
+      Directory(targetSourceDir).deleteIfExistsSync(recursive: true);
+      Directory(targetSourceDir).createSync(recursive: true);
+      for (var file in Directory(comicSourceDir).listSync(followLinks: false)) {
         if (file is File) {
-          var targetFile =
-              FilePath.join(App.dataPath, "comic_source", file.name);
+          var safeName = sanitizeFileName(p.basename(file.path));
+          var targetFile = safeJoinWithin(targetSourceDir, safeName);
           await file.copy(targetFile);
         }
       }
@@ -132,7 +157,7 @@ Future<void> importPicaData(File file) async {
             .map((e) => e["name"] as String)
             .toList();
         folderNames
-            .removeWhere((e) => e == "folder_order" || e == "folder_sync");
+            .removeWhere((e) => !LocalFavoritesManager.isValidFolderName(e));
         for (var folderSyncValue in db.select("SELECT * FROM folder_sync;")) {
           var folderName = folderSyncValue["folder_name"];
           String sourceKey = folderSyncValue["key"];
@@ -202,10 +227,12 @@ Future<void> importPicaData(File file) async {
               "ep": comic["ep"],
               "page": comic["page"],
               "time": comic["time"],
-              "title": comic["title"],
-              "subtitle": comic["subtitle"],
-              "cover": comic["cover"],
-              "readEpisode": [comic["ep"]],
+              "title": comic["title"]?.toString() ?? "",
+              "subtitle": comic["subtitle"]?.toString() ?? "",
+              "cover": comic["cover"]?.toString() ?? "",
+              "readEpisode": comic["ep"] == null
+                  ? <String>[]
+                  : [comic["ep"].toString()],
             }),
           );
         }

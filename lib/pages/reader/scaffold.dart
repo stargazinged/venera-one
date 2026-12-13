@@ -125,7 +125,9 @@ class _ReaderScaffoldState extends State<_ReaderScaffold> {
   bool? rotation;
 
   void update() {
-    setState(() {});
+    if (mounted) {
+      setState(() {});
+    }
   }
 
   @override
@@ -408,7 +410,7 @@ class _ReaderScaffoldState extends State<_ReaderScaffold> {
           if (imageFavoritesEp.eid != eid) {
             // 空字符串说明是从pica导入的, 那我们就手动刷一遍保证一致
             if (imageFavoritesEp.eid == "") {
-              imageFavoritesEp.eid == eid;
+              imageFavoritesEp.eid = eid;
             } else {
               // 避免多章节漫画源的章节顺序发生变化, 如果情况比较多, 做一个以eid为准更新ep的功能
               showToast(
@@ -717,8 +719,9 @@ class _ReaderScaffoldState extends State<_ReaderScaffold> {
     var fileType = detectFileType(data);
     // Save file name: ComicName_EP{chapter}_P{page}.{ext} to avoid conflict.
     // The chapter index of different group is continuous, so we use chapter number is enough.
-    var filename =
-        "${context.reader.widget.name}_EP${context.reader.chapter}_P${imageIndex + 1}${fileType.ext}";
+    var filename = sanitizeFileName(
+      "${context.reader.widget.name}_EP${context.reader.chapter}_P${imageIndex + 1}${fileType.ext}",
+    );
     saveFile(data: data, filename: filename);
   }
 
@@ -729,8 +732,9 @@ class _ReaderScaffoldState extends State<_ReaderScaffold> {
     }
     var (imageIndex, data) = result;
     var fileType = detectFileType(data);
-    var filename =
-        "${context.reader.widget.name}_EP${context.reader.chapter}_P${imageIndex + 1}${fileType.ext}";
+    var filename = sanitizeFileName(
+      "${context.reader.widget.name}_EP${context.reader.chapter}_P${imageIndex + 1}${fileType.ext}",
+    );
     Share.shareFile(data: data, filename: filename, mime: fileType.mime);
   }
 
@@ -929,10 +933,10 @@ class _ReaderScaffoldState extends State<_ReaderScaffold> {
       return singleImageIndex;
     } else {
       var location = await _showSelectImageOverlay();
-      if (location == null) {
+      if (location == null || !mounted) {
         return null;
       }
-      var imageKey = imageViewController!.getImageKeyByOffset(location);
+      var imageKey = imageViewController?.getImageKeyByOffset(location);
       if (imageKey == null) {
         return null;
       }
@@ -944,7 +948,7 @@ class _ReaderScaffoldState extends State<_ReaderScaffold> {
   /// Returns (imageIndex, imageData) or null if cancelled.
   Future<(int, Uint8List)?> selectImageToData() async {
     var i = await selectImage();
-    if (i == null) {
+    if (i == null || !mounted) {
       return null;
     }
     var imageKey = context.reader.images![i];
@@ -952,9 +956,18 @@ class _ReaderScaffoldState extends State<_ReaderScaffold> {
     if (imageKey.startsWith("file://")) {
       data = await File(imageKey.substring(7)).readAsBytes();
     } else {
-      data = await (await CacheManager().findCache(
-        "$imageKey@${context.reader.type.sourceKey}@${context.reader.cid}@${context.reader.eid}",
-      ))!.readAsBytes();
+      var cache = await CacheManager().findCache(
+        ImageDownloader.comicImageCacheKey(
+          imageKey,
+          context.reader.type.comicSource?.key,
+          context.reader.cid,
+          context.reader.eid,
+        ),
+      );
+      if (cache == null) {
+        return null;
+      }
+      data = await cache.readAsBytes();
     }
     return (i, data);
   }
@@ -1014,12 +1027,18 @@ class _BatteryWidgetState extends State<_BatteryWidget> {
     try {
       _batteryLevel = await _battery.batteryLevel;
       state = await _battery.batteryState;
+      if (!mounted) return;
       if (_batteryLevel > 0 && state != BatteryState.unknown) {
         setState(() {
           _hasBattery = true;
         });
         _timer = Timer.periodic(const Duration(seconds: 1), (timer) {
+          if (!mounted) {
+            timer.cancel();
+            return;
+          }
           _battery.batteryLevel.then((level) {
+            if (!mounted) return;
             if (_batteryLevel != level) {
               setState(() {
                 _batteryLevel = level;

@@ -1,4 +1,5 @@
 import 'package:flutter/foundation.dart';
+import 'package:path/path.dart' as p;
 import 'package:venera/components/components.dart';
 import 'package:venera/components/window_frame.dart';
 import 'package:venera/foundation/app.dart';
@@ -127,10 +128,11 @@ class DataSync with ChangeNotifier {
         adapter: RHttpAdapter(),
       );
 
+      File? data;
       try {
         appdata.settings['dataVersion']++;
         await appdata.saveData(false);
-        var data = await exportAppData(
+        data = await exportAppData(
             appdata.settings['disableSyncFields'].toString().isNotEmpty
         );
         var time =
@@ -139,24 +141,35 @@ class DataSync with ChangeNotifier {
         filename += '-';
         filename += appdata.settings['dataVersion'].toString();
         filename += '.venera';
-        var files = await client.readDir('/');
-        files = files.where((e) => e.name!.endsWith('.venera')).toList();
-        var old = files.firstWhereOrNull((e) => e.name!.startsWith("$time-"));
-        if (old != null) {
-          await client.remove(old.name!);
-        }
-        if (files.length >= 10) {
-          files.sort((a, b) => a.name!.compareTo(b.name!));
-          await client.remove(files.first.name!);
-        }
+        // Upload new backup first so a failed upload never deletes existing cloud data.
         await client.write(filename, await data.readAsBytes());
-        data.deleteIgnoreError();
+        var files = await client.readDir('/');
+        files = files
+            .where((e) => e.name != null && e.name!.endsWith('.venera'))
+            .toList();
+        for (var old in files) {
+          if (old.name != filename && old.name!.startsWith("$time-")) {
+            await client.remove(old.name!);
+          }
+        }
+        files.removeWhere(
+            (e) => e.name != filename && e.name!.startsWith("$time-"));
+        if (files.length > 10) {
+          files.sort((a, b) => a.name!.compareTo(b.name!));
+          for (var i = 0; i < files.length - 10; i++) {
+            if (files[i].name != filename) {
+              await client.remove(files[i].name!);
+            }
+          }
+        }
         Log.info("Upload Data", "Data uploaded successfully");
         return const Res(true);
       } catch (e, s) {
         Log.error("Upload Data", e, s);
         _lastError = e.toString();
         return Res.error(e.toString());
+      } finally {
+        data?.deleteIgnoreError();
       }
     } finally {
       _isUploading = false;
@@ -211,7 +224,8 @@ class DataSync with ChangeNotifier {
           }
         }
         Log.info("Data Sync", "Downloading data from WebDAV server");
-        var localFile = File(FilePath.join(App.cachePath, file.name!));
+        var safeFileName = sanitizeFileName(p.basename(file.name!));
+        var localFile = File(safeJoinWithin(App.cachePath, safeFileName));
         await client.read2File(file.name!, localFile.path);
         await importAppData(localFile, true);
         await localFile.delete();

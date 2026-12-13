@@ -510,10 +510,12 @@ class WindowPlacement {
 
   static WindowPlacement cache = defaultPlacement;
 
-  static Timer? timer;
+  static Timer? _debounceTimer;
+  static _WindowPlacementListener? _listener;
 
-  static void loop() async {
-    timer ??= Timer.periodic(const Duration(milliseconds: 100), (timer) async {
+  static void _scheduleSave() {
+    _debounceTimer?.cancel();
+    _debounceTimer = Timer(const Duration(milliseconds: 300), () async {
       var placement = await WindowPlacement.current;
       if (placement.rect != cache.rect ||
           placement.isMaximized != cache.isMaximized) {
@@ -523,9 +525,44 @@ class WindowPlacement {
     });
   }
 
+  static void loop() {
+    if (_listener != null) return;
+    _listener = _WindowPlacementListener();
+    windowManager.addListener(_listener!);
+  }
+
+  static void dispose() {
+    _debounceTimer?.cancel();
+    _debounceTimer = null;
+    if (_listener != null) {
+      windowManager.removeListener(_listener!);
+      _listener = null;
+    }
+  }
+
   static bool validate(Rect rect) {
     return rect.topLeft.dx >= 0 && rect.topLeft.dy >= 0;
   }
+}
+
+class _WindowPlacementListener with WindowListener {
+  @override
+  void onWindowMove() => WindowPlacement._scheduleSave();
+
+  @override
+  void onWindowMoved() => WindowPlacement._scheduleSave();
+
+  @override
+  void onWindowResize() => WindowPlacement._scheduleSave();
+
+  @override
+  void onWindowResized() => WindowPlacement._scheduleSave();
+
+  @override
+  void onWindowMaximize() => WindowPlacement._scheduleSave();
+
+  @override
+  void onWindowUnmaximize() => WindowPlacement._scheduleSave();
 }
 
 class VirtualWindowFrame extends StatefulWidget {

@@ -79,18 +79,19 @@ class ComicSourcePage extends StatelessWidget {
     try {
       var res = await _getWithMirrorFallback(source.url);
       if (cancel) return;
-      controller?.close();
       await ComicSourceParser().parse(res.data!, source.filePath);
       await io.File(source.filePath).writeAsString(res.data!);
-      if (ComicSourceManager().availableUpdates.containsKey(source.key)) {
-        ComicSourceManager().availableUpdates.remove(source.key);
-      }
+      ComicSourceManager().removeAvailableUpdate(source.key);
     } catch (e) {
       if (cancel) return;
       if (showLoading) {
         App.rootContext.showMessage(message: e.toString());
       } else {
         rethrow;
+      }
+    } finally {
+      if (!cancel) {
+        controller?.close();
       }
     }
     await ComicSourceManager().reload();
@@ -323,17 +324,20 @@ class _BodyState extends State<_Body> {
     );
     int completed = 0;
     int failed = 0;
-    for (final source in sources) {
-      try {
-        await ComicSourcePage.update(source, false);
-      } catch (e) {
-        failed++;
-        Log.error("ComicSourceUpdate", "Failed to update ${source.name}: $e");
+    try {
+      for (final source in sources) {
+        try {
+          await ComicSourcePage.update(source, false);
+        } catch (e) {
+          failed++;
+          Log.error("ComicSourceUpdate", "Failed to update ${source.name}: $e");
+        }
+        completed++;
+        loadingController.setProgress(completed / sources.length);
       }
-      completed++;
-      loadingController.setProgress(completed / sources.length);
+    } finally {
+      loadingController.close();
     }
-    loadingController.close();
     await ComicSourceManager().reload();
     App.forceRebuild();
     if (mounted) {
@@ -391,8 +395,14 @@ class _BodyState extends State<_Body> {
       await addSource(res.data!, fileName);
     } catch (e, s) {
       if (cancel) return;
-      context.showMessage(message: e.toString());
+      if (mounted) {
+        context.showMessage(message: e.toString());
+      }
       Log.error("Add comic source", "$e\n$s");
+    } finally {
+      if (!cancel) {
+        controller.close();
+      }
     }
   }
 
@@ -775,15 +785,19 @@ class _CheckUpdatesButtonState extends State<_CheckUpdatesButton> {
       try {
         var shouldUpdate = ComicSourceManager().availableUpdates.keys.toList();
         for (var key in shouldUpdate) {
-          var source = ComicSource.find(key)!;
+          var source = ComicSource.find(key);
+          if (source == null) continue;
           await ComicSourcePage.update(source, false);
           current++;
           loadingController.setProgress(current / total);
         }
       } catch (e) {
-        context.showMessage(message: e.toString());
+        if (mounted) {
+          context.showMessage(message: e.toString());
+        }
+      } finally {
+        loadingController.close();
       }
-      loadingController.close();
     }
   }
 

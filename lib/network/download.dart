@@ -463,8 +463,18 @@ class ImagesDownloadTask extends DownloadTask with _TransferSpeedMixin {
       }
     }
 
+    final sourceKey = json["source"];
+    final source = sourceKey is String ? ComicSource.find(sourceKey) : null;
+    if (source == null) {
+      Log.warning(
+        "Download",
+        "Skipping download task for missing source: $sourceKey",
+      );
+      return null;
+    }
+
     return ImagesDownloadTask(
-      source: ComicSource.find(json["source"])!,
+      source: source,
       comicId: json["comicId"],
       comic:
           json["comic"] == null ? null : ComicDetails.fromJson(json["comic"]),
@@ -557,8 +567,18 @@ class _ImageDownloadWrapper {
 
   bool isCancelled = false;
 
+  void _completeAll() {
+    for (var c in completers) {
+      if (!c.isCompleted) {
+        c.complete(this);
+      }
+    }
+    completers.clear();
+  }
+
   void cancel() {
     isCancelled = true;
+    _completeAll();
   }
 
   var completers = <Completer<_ImageDownloadWrapper>>[];
@@ -571,6 +591,7 @@ class _ImageDownloadWrapper {
       await for (var p in ImageDownloader.loadComicImageUnwrapped(
           image, task.source.key, task.comicId, chapter)) {
         if (isCancelled) {
+          _completeAll();
           return;
         }
         task.onData(p.currentBytes - lastBytes);
@@ -580,14 +601,20 @@ class _ImageDownloadWrapper {
           var file = saveTo.joinFile("$index${fileType.ext}");
           await file.writeAsBytes(p.imageBytes!);
           isComplete = true;
-          for (var c in completers) {
-            c.complete(this);
-          }
-          completers.clear();
+          _completeAll();
+          return;
         }
+      }
+      if (isCancelled) {
+        _completeAll();
+        return;
+      }
+      if (!isComplete) {
+        throw "Error: Empty response body.";
       }
     } catch (e, s) {
       if (isCancelled) {
+        _completeAll();
         return;
       }
       Log.error("Download", e.toString(), s);
@@ -597,16 +624,12 @@ class _ImageDownloadWrapper {
         return;
       }
       error = e.toString();
-      for (var c in completers) {
-        if (!c.isCompleted) {
-          c.complete(this);
-        }
-      }
+      _completeAll();
     }
   }
 
   Future<_ImageDownloadWrapper> wait() {
-    if (isComplete) {
+    if (isComplete || isCancelled || error != null) {
       return Future.value(this);
     }
     var c = Completer<_ImageDownloadWrapper>();
@@ -840,9 +863,17 @@ class ArchiveDownloadTask extends DownloadTask {
     if (json["type"] != "ArchiveDownloadTask") {
       return null;
     }
+    final comic = ComicDetails.fromJson(json["comic"]);
+    if (ComicSource.find(comic.sourceKey) == null) {
+      Log.warning(
+        "Download",
+        "Skipping archive download task for missing source: ${comic.sourceKey}",
+      );
+      return null;
+    }
     return ArchiveDownloadTask(
       json["archiveUrl"],
-      ComicDetails.fromJson(json["comic"]),
+      comic,
     )..path = json["path"];
   }
 

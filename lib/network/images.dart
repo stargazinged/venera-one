@@ -10,19 +10,32 @@ import 'package:venera/utils/image.dart';
 import 'app_dio.dart';
 
 abstract class ImageDownloader {
+  static String thumbnailCacheKey(String url, String? sourceKey, [String? cid]) {
+    return "$url@$sourceKey${cid != null ? '@$cid' : ''}";
+  }
+
+  static String comicImageCacheKey(
+      String imageKey, String? sourceKey, String cid, String eid) {
+    return "$imageKey@$sourceKey@$cid@$eid";
+  }
+
   static Stream<ImageDownloadProgress> loadThumbnail(
       String url, String? sourceKey,
       [String? cid]) async* {
-    final cacheKey = "$url@$sourceKey${cid != null ? '@$cid' : ''}";
+    final cacheKey = thumbnailCacheKey(url, sourceKey, cid);
     final cache = await CacheManager().findCache(cacheKey);
 
     if (cache != null) {
       var data = await cache.readAsBytes();
-      yield ImageDownloadProgress(
-        currentBytes: data.length,
-        totalBytes: data.length,
-        imageBytes: data,
-      );
+      if (data.isNotEmpty) {
+        yield ImageDownloadProgress(
+          currentBytes: data.length,
+          totalBytes: data.length,
+          imageBytes: data,
+        );
+        return;
+      }
+      await CacheManager().delete(cacheKey);
     }
 
     var configs = <String, dynamic>{};
@@ -80,7 +93,9 @@ abstract class ImageDownloader {
       (configs['onResponse'] as JSInvokable).free();
     }
 
-    await CacheManager().writeCache(cacheKey, buffer);
+    if (buffer.isNotEmpty) {
+      await CacheManager().writeCache(cacheKey, buffer);
+    }
     yield ImageDownloadProgress(
       currentBytes: buffer.length,
       totalBytes: buffer.length,
@@ -102,7 +117,7 @@ abstract class ImageDownloader {
   /// The function will prevent multiple requests for the same image.
   static Stream<ImageDownloadProgress> loadComicImage(
       String imageKey, String? sourceKey, String cid, String eid) {
-    final cacheKey = "$imageKey@$sourceKey@$cid@$eid";
+    final cacheKey = comicImageCacheKey(imageKey, sourceKey, cid, eid);
     if (_loadingImages.containsKey(cacheKey)) {
       return _loadingImages[cacheKey]!.stream;
     }
@@ -123,16 +138,20 @@ abstract class ImageDownloader {
 
   static Stream<ImageDownloadProgress> _loadComicImage(
       String imageKey, String? sourceKey, String cid, String eid) async* {
-    final cacheKey = "$imageKey@$sourceKey@$cid@$eid";
+    final cacheKey = comicImageCacheKey(imageKey, sourceKey, cid, eid);
     final cache = await CacheManager().findCache(cacheKey);
 
     if (cache != null) {
       var data = await cache.readAsBytes();
-      yield ImageDownloadProgress(
-        currentBytes: data.length,
-        totalBytes: data.length,
-        imageBytes: data,
-      );
+      if (data.isNotEmpty) {
+        yield ImageDownloadProgress(
+          currentBytes: data.length,
+          totalBytes: data.length,
+          imageBytes: data,
+        );
+        return;
+      }
+      await CacheManager().delete(cacheKey);
     }
 
     Future<Map<String, dynamic>?> Function()? onLoadFailed;
@@ -140,7 +159,7 @@ abstract class ImageDownloader {
     var configs = <String, dynamic>{};
     if (sourceKey != null) {
       var comicSource = ComicSource.find(sourceKey);
-      configs = (await comicSource!.getImageLoadingConfig
+      configs = (await comicSource?.getImageLoadingConfig
               ?.call(imageKey, cid, eid)) ??
           {};
     }
@@ -213,7 +232,9 @@ abstract class ImageDownloader {
           data = newData;
         }
 
-        await CacheManager().writeCache(cacheKey, data);
+        if (data.isNotEmpty) {
+          await CacheManager().writeCache(cacheKey, data);
+        }
         yield ImageDownloadProgress(
           currentBytes: data.length,
           totalBytes: data.length,

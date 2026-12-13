@@ -112,7 +112,9 @@ class _ReaderState extends State<Reader>
     with _ReaderLocation, _ReaderWindow, _VolumeListener, _ImagePerPageHandler {
   @override
   void update() {
-    setState(() {});
+    if (mounted) {
+      setState(() {});
+    }
   }
 
   /// The maximum page number for images only (excluding chapter comments page).
@@ -274,6 +276,14 @@ class _ReaderState extends State<Reader>
       fullscreen();
     }
     autoPageTurningTimer?.cancel();
+    autoPageTurningTimer = null;
+    if (_updateHistoryTimer != null) {
+      _updateHistoryTimer!.cancel();
+      _updateHistoryTimer = null;
+      if (history != null) {
+        HistoryManager().addHistoryAsync(history!);
+      }
+    }
     focusNode.dispose();
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
     stopVolumeEvent();
@@ -980,13 +990,19 @@ abstract mixin class _ReaderLocation {
       if (page == this.page && page != 1 && page != totalPages) {
         return false;
       }
+      final controller = _imageViewController;
+      if (controller == null) {
+        return false;
+      }
       final hasAnimation = enablePageAnimation(cid, type);
       if (hasAnimation) {
         _pendingPage = page;
         _animationCount++;
         update();
-        _imageViewController!.animateToPage(page).then((_) {
-          _animationCount--;
+        controller.animateToPage(page).whenComplete(() {
+          if (_animationCount > 0) {
+            _animationCount--;
+          }
           if (_pendingPage == page) {
             _pendingPage = null;
           }
@@ -995,7 +1011,7 @@ abstract mixin class _ReaderLocation {
       } else {
         this.page = page;
         update();
-        _imageViewController!.toPage(page);
+        controller.toPage(page);
       }
       return true;
     }
@@ -1043,8 +1059,11 @@ abstract mixin class _ReaderLocation {
         'autoPageTurningInterval',
       );
       autoPageTurningTimer = Timer.periodic(Duration(seconds: interval), (_) {
-        if (page == maxPage) {
-          autoPageTurningTimer!.cancel();
+        if (page >= maxPage) {
+          autoPageTurningTimer?.cancel();
+          autoPageTurningTimer = null;
+          update();
+          return;
         }
         toNextPage();
       });

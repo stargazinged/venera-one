@@ -57,20 +57,18 @@ class ComicSourceParser {
   String? _name;
 
   Future<ComicSource> createAndParse(String js, String fileName) async {
-    if (!fileName.endsWith("js")) {
-      fileName = "$fileName.js";
+    var safeName = sanitizeFileName(p.basename(fileName));
+    if (!safeName.endsWith(".js")) {
+      safeName = "$safeName.js";
     }
-    var file = File(FilePath.join(App.dataPath, "comic_source", fileName));
+    final sourceDir = FilePath.join(App.dataPath, "comic_source");
+    Directory(sourceDir).createSync(recursive: true);
+    var file = File(safeJoinWithin(sourceDir, safeName));
     if (file.existsSync()) {
+      final baseName = p.basenameWithoutExtension(safeName);
       int i = 0;
       while (file.existsSync()) {
-        file = File(
-          FilePath.join(
-            App.dataPath,
-            "comic_source",
-            "${fileName.split('.').first}($i).js",
-          ),
-        );
+        file = File(safeJoinWithin(sourceDir, "$baseName($i).js"));
         i++;
       }
     }
@@ -508,7 +506,7 @@ class ComicSourceParser {
             target = PageJumpTarget(_key!, 'search', {"keyword": tags[i]});
           } else if (itemType == 'search_with_namespace') {
             target = PageJumpTarget(_key!, 'search', {
-              "keyword": "$name:$tags[i]",
+              "keyword": "$name:${tags[i]}",
             });
           } else {
             target = PageJumpTarget(_key!, itemType, null);

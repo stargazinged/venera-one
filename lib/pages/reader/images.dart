@@ -53,6 +53,7 @@ class _ReaderImagesState extends State<_ReaderImages> {
           reader.type,
           reader.chapter,
         );
+        if (!mounted) return;
         setState(() {
           reader.images = images;
           reader.isLoading = false;
@@ -66,6 +67,7 @@ class _ReaderImagesState extends State<_ReaderImages> {
         return;
       } catch (e) {
         if (reader.type == ComicType.local) {
+          if (!mounted) return;
           setState(() {
             error = e.toString();
             reader.isLoading = false;
@@ -81,11 +83,24 @@ class _ReaderImagesState extends State<_ReaderImages> {
       }
     }
 
+    var comicSource = reader.type.comicSource;
+    if (comicSource?.loadComicPages == null) {
+      if (!mounted) return;
+      setState(() {
+        error = "Comic source not found".tl;
+        reader.isLoading = false;
+        inProgress = false;
+      });
+      context.readerScaffold.update();
+      return;
+    }
+
     var cp = reader.widget.chapters?.ids.elementAtOrNull(reader.chapter - 1);
-    var res = await reader.type.comicSource!.loadComicPages!(
+    var res = await comicSource!.loadComicPages!(
       reader.widget.cid,
       cp,
     );
+    if (!mounted) return;
     if (res.error) {
       setState(() {
         error = res.errorMessage;
@@ -219,9 +234,30 @@ class _GalleryModeState extends State<_GalleryMode>
     controller = PageController(initialPage: reader.page);
     reader._imageViewController = this;
     Future.microtask(() {
-      context.readerScaffold.setFloatingButton(0);
+      if (mounted) {
+        context.readerScaffold.setFloatingButton(0);
+      }
     });
     super.initState();
+  }
+
+  @override
+  void dispose() {
+    keyRepeatTimer?.cancel();
+    keyRepeatTimer = null;
+    for (final entry in _aspectRatioListeners.values) {
+      entry.$1.removeListener(entry.$2);
+    }
+    _aspectRatioListeners.clear();
+    for (final c in photoViewControllers.values) {
+      c.dispose();
+    }
+    photoViewControllers.clear();
+    controller.dispose();
+    if (reader._imageViewController == this) {
+      reader._imageViewController = null;
+    }
+    super.dispose();
   }
 
   /// Get the range of images for the given page. [page] is 1-based.
@@ -410,11 +446,13 @@ class _GalleryModeState extends State<_GalleryMode>
               context.readerScaffold.openOrClose();
             }
           }
-          // Remove other pages' controllers to reset their state.
+          // Reset adjacent pages' controllers and dispose far-away controllers.
           var keys = photoViewControllers.keys.toList();
           for (var key in keys) {
-            if (key != i) {
-              photoViewControllers.remove(key);
+            if ((key - i).abs() > 1) {
+              photoViewControllers.remove(key)?.dispose();
+            } else if (key != i) {
+              photoViewControllers[key]?.reset();
             }
           }
         },
@@ -423,35 +461,46 @@ class _GalleryModeState extends State<_GalleryMode>
   }
 
   final _wideImageKeys = <String, bool>{};
+  final _aspectRatioListeners = <String, (ImageStream, ImageStreamListener)>{};
 
   void _inspectImageAspectRatio(String imageKey, ImageProvider provider) {
-    if (_wideImageKeys.containsKey(imageKey)) return;
+    if (_wideImageKeys.containsKey(imageKey) ||
+        _aspectRatioListeners.containsKey(imageKey)) {
+      return;
+    }
     final stream = provider.resolve(ImageConfiguration.empty);
     late ImageStreamListener listener;
     listener = ImageStreamListener(
       (ImageInfo info, bool synchronousCall) {
-        final isWide = info.image.width > info.image.height * 1.18;
-        if (_wideImageKeys[imageKey] != isWide) {
-          _wideImageKeys[imageKey] = isWide;
-          if (!synchronousCall && mounted) {
-            if (SchedulerBinding.instance.schedulerPhase ==
-                SchedulerPhase.persistentCallbacks) {
-              SchedulerBinding.instance.addPostFrameCallback((_) {
-                if (mounted) {
-                  setState(() {});
-                }
-              });
-            } else {
-              setState(() {});
+        try {
+          final isWide = info.image.width > info.image.height * 1.18;
+          if (_wideImageKeys[imageKey] != isWide) {
+            _wideImageKeys[imageKey] = isWide;
+            if (!synchronousCall && mounted) {
+              if (SchedulerBinding.instance.schedulerPhase ==
+                  SchedulerPhase.persistentCallbacks) {
+                SchedulerBinding.instance.addPostFrameCallback((_) {
+                  if (mounted) {
+                    setState(() {});
+                  }
+                });
+              } else {
+                setState(() {});
+              }
             }
           }
+        } finally {
+          info.dispose();
+          _aspectRatioListeners.remove(imageKey);
+          stream.removeListener(listener);
         }
-        stream.removeListener(listener);
       },
       onError: (_, _) {
+        _aspectRatioListeners.remove(imageKey);
         stream.removeListener(listener);
       },
     );
+    _aspectRatioListeners[imageKey] = (stream, listener);
     stream.addListener(listener);
   }
 
@@ -720,9 +769,16 @@ class _GalleryModeState extends State<_GalleryMode>
     if (imageKey.startsWith("file://")) {
       return await File(imageKey.substring(7)).readAsBytes();
     } else {
-      return (await CacheManager().findCache(
-        "$imageKey@${context.reader.type.sourceKey}@${context.reader.cid}@${context.reader.eid}",
-      ))!.readAsBytes();
+      var cache = await CacheManager().findCache(
+        ImageDownloader.comicImageCacheKey(
+          imageKey,
+          reader.type.comicSource?.key,
+          reader.cid,
+          reader.eid,
+        ),
+      );
+      if (cache == null) return null;
+      return await cache.readAsBytes();
     }
   }
 
@@ -782,7 +838,7 @@ class _ContinuousModeState extends State<_ContinuousMode>
   ScrollController get scrollController => _scrollController!;
 
   var isCTRLPressed = false;
-  static var _isMouseScrolling = false;
+  var _isMouseScrolling = false;
   var fingers = 0;
   bool disableScroll = false;
 
@@ -798,10 +854,10 @@ class _ContinuousModeState extends State<_ContinuousMode>
   var imageStates = <State<ComicImage>>{};
 
   void delayedSetIsScrolling(bool value) {
-    Future.delayed(
-      const Duration(milliseconds: 300),
-      () => delayedIsScrolling = value,
-    );
+    Future.delayed(const Duration(milliseconds: 300), () {
+      if (!mounted) return;
+      delayedIsScrolling = value;
+    });
   }
 
   bool prepareToPrevChapter = false;
@@ -818,20 +874,27 @@ class _ContinuousModeState extends State<_ContinuousMode>
     reader._imageViewController = this;
     itemPositionsListener.itemPositions.addListener(onPositionChanged);
     cached = List.filled(reader.maxPage + 2, false);
-    Future.delayed(
-      const Duration(milliseconds: 100),
-      () => cacheImages(reader.page),
-    );
+    Future.delayed(const Duration(milliseconds: 100), () {
+      if (!mounted) return;
+      cacheImages(reader.page);
+    });
     super.initState();
   }
 
   @override
   void dispose() {
     itemPositionsListener.itemPositions.removeListener(onPositionChanged);
+    _scrollController?.removeListener(onScroll);
+    _scrollController = null;
+    photoViewController.dispose();
+    if (reader._imageViewController == this) {
+      reader._imageViewController = null;
+    }
     super.dispose();
   }
 
   void onPositionChanged() {
+    if (!mounted) return;
     if (itemPositionsListener.itemPositions.value.isEmpty) {
       return;
     }
@@ -847,6 +910,9 @@ class _ContinuousModeState extends State<_ContinuousMode>
   double? _futurePosition;
 
   void smoothTo(double offset) {
+    if (!mounted || _scrollController == null || !scrollController.hasClients) {
+      return;
+    }
     if (HardwareKeyboard.instance.isShiftPressed) {
       return;
     }
@@ -881,6 +947,11 @@ class _ContinuousModeState extends State<_ContinuousMode>
     scrollController
         .animateTo(_futurePosition!, duration: duration, curve: Curves.linear)
         .then((_) {
+          if (!mounted ||
+              _scrollController == null ||
+              !scrollController.hasClients) {
+            return;
+          }
           var current = scrollController.position.pixels;
           if (current == target && current == _futurePosition) {
             _futurePosition = null;
@@ -912,6 +983,9 @@ class _ContinuousModeState extends State<_ContinuousMode>
   }
 
   void onScroll() {
+    if (!mounted || _scrollController == null || !scrollController.hasClients) {
+      return;
+    }
     if (prepareToPrevChapter) {
       jumpToNextChapter = false;
       jumpToPrevChapter =
@@ -1053,7 +1127,10 @@ class _ContinuousModeState extends State<_ContinuousMode>
       },
       onPointerMove: (event) {
         Offset value = event.delta;
-        if (photoViewController.scale == 1 || fingers != 1) {
+        if (photoViewController.scale == 1 ||
+            fingers != 1 ||
+            _scrollController == null ||
+            !scrollController.hasClients) {
           return;
         }
         Offset offset;
@@ -1091,7 +1168,9 @@ class _ContinuousModeState extends State<_ContinuousMode>
 
         if (notification is ScrollUpdateNotification &&
             (scale - 1).abs() < 0.05) {
-          if (!scrollController.hasClients) return false;
+          if (_scrollController == null || !scrollController.hasClients) {
+            return false;
+          }
           if (scrollController.position.pixels <=
                   scrollController.position.minScrollExtent &&
               !reader.isFirstChapterOfGroup) {
@@ -1286,6 +1365,7 @@ class _ContinuousModeState extends State<_ContinuousMode>
     if (key == LogicalKeyboardKey.space ||
         key == LogicalKeyboardKey.pageDown ||
         key == LogicalKeyboardKey.pageUp) {
+      if (_scrollController == null || !scrollController.hasClients) return;
       final backward = key == LogicalKeyboardKey.pageUp ||
           (key == LogicalKeyboardKey.space && isShift);
       final delta = (backward ? -1 : 1) * context.height * 0.82;
@@ -1323,6 +1403,7 @@ class _ContinuousModeState extends State<_ContinuousMode>
     } else if (reader.mode == ReaderMode.continuousRightToLeft && isRightKey) {
       forward = false;
     }
+    if (_scrollController == null || !scrollController.hasClients) return;
     if (forward == true) {
       scrollController.animateTo(
         scrollController.offset + context.height * 0.28,
@@ -1353,9 +1434,16 @@ class _ContinuousModeState extends State<_ContinuousMode>
     if (imageKey.startsWith("file://")) {
       return await File(imageKey.substring(7)).readAsBytes();
     } else {
-      return (await CacheManager().findCache(
-        "$imageKey@${context.reader.type.sourceKey}@${context.reader.cid}@${context.reader.eid}",
-      ))!.readAsBytes();
+      var cache = await CacheManager().findCache(
+        ImageDownloader.comicImageCacheKey(
+          imageKey,
+          reader.type.comicSource?.key,
+          reader.cid,
+          reader.eid,
+        ),
+      );
+      if (cache == null) return null;
+      return await cache.readAsBytes();
     }
   }
 
@@ -1382,7 +1470,7 @@ ImageProvider _createImageProviderFromKey(
     reader.type.comicSource?.key,
     reader.cid,
     reader.eid,
-    reader.page,
+    page,
     enableResize: reader
         .mode
         .isContinuous, // For continuous mode, we need to resize the image to improve performance

@@ -1,6 +1,7 @@
 import 'dart:math';
 
 import 'package:flutter/foundation.dart';
+import 'package:path/path.dart' as p;
 import 'package:venera/components/components.dart';
 import 'package:venera/foundation/app.dart';
 import 'package:venera/foundation/comic_source/comic_source.dart';
@@ -44,7 +45,9 @@ class ImportComic {
     if (dir != null) {
       var files = (await dir.list().toList()).whereType<File>().toList();
       const supportedExtensions = ['cbz', 'zip', '7z', 'cb7'];
-      files.removeWhere((e) => !supportedExtensions.contains(e.extension));
+      files.removeWhere(
+        (e) => !supportedExtensions.contains(e.extension.toLowerCase()),
+      );
       Map<String?, List<LocalComic>> imported = {};
       var controller = showLoadingDialog(App.rootContext, allowCancel: false);
       var comics = <LocalComic>[];
@@ -80,17 +83,40 @@ class ImportComic {
       cancelled = true;
     });
 
+    sql.Database? db;
     try {
-      var db = sql.sqlite3.open(dbFile.path);
+      db = sql.sqlite3.open(dbFile.path);
 
       Future<List<LocalComic>> validateComics(List<sql.Row> comics) async {
+        const ehCategories = [
+          "MISC",
+          "DOUJINSHI",
+          "MANGA",
+          "ARTISTCG",
+          "GAMECG",
+          "IMAGE SET",
+          "COSPLAY",
+          "ASIAN PORN",
+          "NON-H",
+          "WESTERN",
+        ];
         List<LocalComic> imported = [];
         for (var comic in comics) {
           if (cancelled) {
             return imported;
           }
-          var comicDir = Directory(
-              FilePath.join(comicSrc.path, comic['DIRNAME'] as String));
+          final rawDirName = comic['DIRNAME'];
+          if (rawDirName is! String || rawDirName.isEmpty) {
+            continue;
+          }
+          String comicDirPath;
+          try {
+            comicDirPath = safeJoinWithin(comicSrc.path, rawDirName);
+          } catch (e) {
+            Log.warning("Import Comic", "Skipped unsafe dirname: $rawDirName");
+            continue;
+          }
+          var comicDir = Directory(comicDirPath);
           String titleJP =
               comic['TITLE_JPN'] == null ? "" : comic['TITLE_JPN'] as String;
           String title = titleJP == "" ? comic['TITLE'] as String : titleJP;
@@ -98,23 +124,17 @@ class ImportComic {
           DateTime downloadTime = timeStamp != 0
               ? DateTime.fromMillisecondsSinceEpoch(timeStamp)
               : DateTime.now();
+          final categoryRaw = comic['CATEGORY'];
+          final comicTags = <String>[];
+          if (categoryRaw is int && categoryRaw > 0) {
+            final idx = (log(categoryRaw) / ln2).floor();
+            if (idx >= 0 && idx < ehCategories.length) {
+              comicTags.add(ehCategories[idx]);
+            }
+          }
           var comicObj = await _checkSingleComic(comicDir,
               title: title,
-              tags: [
-                //1 >> x
-                [
-                  "MISC",
-                  "DOUJINSHI",
-                  "MANGA",
-                  "ARTISTCG",
-                  "GAMECG",
-                  "IMAGE SET",
-                  "COSPLAY",
-                  "ASIAN PORN",
-                  "NON-H",
-                  "WESTERN",
-                ][(log(comic['CATEGORY'] as int) / ln2).floor()]
-              ],
+              tags: comicTags,
               createTime: downloadTime);
           if (comicObj == null) {
             continue;
@@ -151,16 +171,20 @@ class ImportComic {
           LocalFavoritesManager().createFolder(folderName);
         }
       }
-      db.dispose();
 
       //Android specific
-      var cache = FilePath.join(App.cachePath, dbFile.name);
+      var cache = safeJoinWithin(
+        App.cachePath,
+        sanitizeFileName(p.basename(dbFile.name)),
+      );
       await File(cache).deleteIgnoreError();
     } catch (e, s) {
       Log.error("Import Comic", e.toString(), s);
       App.rootContext.showMessage(message: e.toString());
+    } finally {
+      db?.dispose();
+      controller.close();
     }
-    controller.close();
     if (cancelled) return false;
     return registerComics(imported, copyToLocal);
   }
@@ -257,6 +281,7 @@ class ImportComic {
     var chapters = <String>[];
     var coverPath = ''; // relative path to the cover image
     var fileList = <String>[];
+    const imageExtensions = ['jpg', 'jpeg', 'png', 'webp', 'gif', 'jpe'];
     await for (var entry in directory.list()) {
       if (entry is Directory) {
         hasChapters = true;
@@ -269,30 +294,36 @@ class ImportComic {
           }
         }
       } else if (entry is File) {
-        const imageExtensions = ['jpg', 'jpeg', 'png', 'webp', 'gif', 'jpe'];
-        if (imageExtensions.contains(entry.extension)) {
+        if (imageExtensions.contains(entry.extension.toLowerCase())) {
           fileList.add(entry.name);
         }
       }
     }
 
-    if (fileList.isEmpty) {
+    if (fileList.isEmpty && !hasChapters) {
       return null;
     }
 
-    fileList.sort();
-    coverPath = fileList.firstWhereOrNull((l) => l.startsWith('cover')) ??
-        fileList.first;
+    if (fileList.isNotEmpty) {
+      fileList.sort();
+      coverPath = fileList.firstWhereOrNull((l) => l.startsWith('cover')) ??
+          fileList.first;
+    }
 
     chapters.sort();
     if (hasChapters && coverPath == '') {
       // use the first image in the first chapter as the cover
-      var firstChapter = Directory('${directory.path}/${chapters.first}');
+      var firstChapter = Directory(FilePath.join(directory.path, chapters.first));
+      var chapterImages = <String>[];
       await for (var entry in firstChapter.list()) {
-        if (entry is File) {
-          coverPath = entry.name;
-          break;
+        if (entry is File &&
+            imageExtensions.contains(entry.extension.toLowerCase())) {
+          chapterImages.add(entry.name);
         }
+      }
+      chapterImages.sort();
+      if (chapterImages.isNotEmpty) {
+        coverPath = FilePath.join(chapters.first, chapterImages.first);
       }
     }
     if (coverPath == '') {
@@ -324,14 +355,16 @@ class ImportComic {
       Map<String, String> result = {};
       for (var dir in toBeCopied) {
         var source = Directory(dir);
-        var dest = Directory("$destination/${source.name}");
+        var safeName = sanitizeFileName(p.basename(source.path));
+        var dest = Directory(safeJoinWithin(destination, safeName));
         if (dest.existsSync()) {
           // The destination directory already exists, and it is not managed by the app.
           // Rename the old directory to avoid conflicts.
           Log.info("Import Comic",
               "Directory already exists: ${source.name}\nRenaming the old directory.");
-          dest.renameSync(
-              findValidDirectoryName(dest.parent.path, "${dest.path}_old"));
+          var backupName =
+              findValidDirectoryName(dest.parent.path, "${dest.name}_old");
+          dest.renameSync(safeJoinWithin(dest.parent.path, backupName));
         }
         dest.createSync();
         await copyDirectory(source, dest);

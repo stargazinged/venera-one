@@ -224,6 +224,25 @@ class LocalFavoritesManager with ChangeNotifier {
     return counts[folder] ?? 0;
   }
 
+  static bool isValidFolderName(String name) {
+    if (name.isEmpty) return false;
+    if (name.contains('"') || name.contains('\x00')) return false;
+    final lower = name.toLowerCase();
+    if (lower == 'folder_order' ||
+        lower == 'folder_sync' ||
+        lower.startsWith('sqlite_')) {
+      return false;
+    }
+    return true;
+  }
+
+  static String _validateFolderTable(String folder) {
+    if (!isValidFolderName(folder)) {
+      throw ArgumentError("Invalid folder name: $folder");
+    }
+    return folder;
+  }
+
   Future<void> init() async {
     counts = {};
     _db = sqlite3.open("${App.dataPath}/local_favorite.db");
@@ -242,6 +261,7 @@ class LocalFavoritesManager with ChangeNotifier {
     """);
     var folderNames = _getFolderNamesWithDB();
     for (var folder in folderNames) {
+      _validateFolderTable(folder);
       var columns = _db.select("""
         pragma table_info("$folder");
       """);
@@ -259,8 +279,6 @@ class LocalFavoritesManager with ChangeNotifier {
             where id == ? and type == ?;
           """, [translatedTags, comic.id, comic.type.value]);
         }
-      } else {
-        break;
       }
     }
     await appdata.ensureInit();
@@ -305,6 +323,9 @@ class LocalFavoritesManager with ChangeNotifier {
 
   static Future<Map<int, int>> _initHashedIds(
       List<String> folders, Pointer<void> p) {
+    for (var folder in folders) {
+      _validateFolderTable(folder);
+    }
     return Isolate.run(() {
       var db = sqlite3.fromPointer(p);
       var hashedIds = <int, int>{};
@@ -361,8 +382,7 @@ class LocalFavoritesManager with ChangeNotifier {
 
   List<String> _getFolderNamesWithDB() {
     final folders = _getTablesWithDB();
-    folders.remove('folder_sync');
-    folders.remove('folder_order');
+    folders.removeWhere((e) => !isValidFolderName(e));
     var folderToOrder = <String, int>{};
     for (var folder in folders) {
       var res = _db.select("""
@@ -392,6 +412,7 @@ class LocalFavoritesManager with ChangeNotifier {
   }
 
   int count(String folderName) {
+    _validateFolderTable(folderName);
     return _db.select("""
       select count(*) as c
       from "$folderName"
@@ -401,6 +422,7 @@ class LocalFavoritesManager with ChangeNotifier {
   List<String> get folderNames => _getFolderNamesWithDB();
 
   int maxValue(String folder) {
+    _validateFolderTable(folder);
     return _db.select("""
         SELECT MAX(display_order) AS max_value
         FROM "$folder";
@@ -408,6 +430,7 @@ class LocalFavoritesManager with ChangeNotifier {
   }
 
   int minValue(String folder) {
+    _validateFolderTable(folder);
     return _db.select("""
         SELECT MIN(display_order) AS min_value
         FROM "$folder";
@@ -415,6 +438,7 @@ class LocalFavoritesManager with ChangeNotifier {
   }
 
   List<FavoriteItem> getFolderComics(String folder) {
+    _validateFolderTable(folder);
     var rows = _db.select("""
         select * from "$folder"
         ORDER BY display_order;
@@ -424,6 +448,7 @@ class LocalFavoritesManager with ChangeNotifier {
 
   static Future<List<FavoriteItem>> _getFolderComicsAsync(
       String folder, Pointer<void> p) {
+    _validateFolderTable(folder);
     return Isolate.run(() {
       var db = sqlite3.fromPointer(p);
       var rows = db.select("""
@@ -470,12 +495,26 @@ class LocalFavoritesManager with ChangeNotifier {
     return _getAllComicsAsync(folderNames, _db.handle);
   }
 
-  void addTagTo(String folder, String id, String tag) {
+  void addTagTo(String folder, String id, ComicType type, String tag) {
+    _validateFolderTable(folder);
+    final rows = _db.select("""
+      select tags from "$folder"
+      where id == ? and type == ?;
+    """, [id, type.value]);
+    if (rows.isEmpty) {
+      return;
+    }
+    final existing = (rows.first["tags"] as String)
+        .split(",")
+        .where((e) => e.isNotEmpty)
+        .toList();
+    final updated = [tag, ...existing];
+    final translatedTags = _translateTags(updated);
     _db.execute("""
       update "$folder"
-      set tags = ? || tags
-      where id == ?
-    """, ['$tag,', id]);
+      set tags = ?, translated_tags = ?
+      where id == ? and type == ?;
+    """, [updated.join(","), translatedTags, id, type.value]);
     notifyListeners();
   }
 
@@ -497,11 +536,6 @@ class LocalFavoritesManager with ChangeNotifier {
 
   /// create a folder
   String createFolder(String name, [bool renameWhenInvalidName = false]) {
-    if (name.contains('"')) {
-      // The name is used directly as a SQL table identifier, so a double
-      // quote would allow breaking out of the quoted identifier.
-      throw "Invalid name";
-    }
     if (name.isEmpty) {
       if (renameWhenInvalidName) {
         int i = 0;
@@ -513,14 +547,15 @@ class LocalFavoritesManager with ChangeNotifier {
         throw "name is empty!";
       }
     }
+    _validateFolderTable(name);
     if (existsFolder(name)) {
       if (renameWhenInvalidName) {
         var prevName = name;
         int i = 0;
-        while (existsFolder(i.toString())) {
+        while (existsFolder("$prevName$i")) {
           i++;
         }
-        name = prevName + i.toString();
+        name = "$prevName$i";
       } else {
         throw Exception("Folder is existing");
       }
@@ -572,6 +607,7 @@ class LocalFavoritesManager with ChangeNotifier {
   }
 
   bool comicExists(String folder, String id, ComicType type) {
+    _validateFolderTable(folder);
     var res = _db.select("""
       select * from "$folder"
       where id == ? and type == ?;
@@ -580,6 +616,7 @@ class LocalFavoritesManager with ChangeNotifier {
   }
 
   FavoriteItem getComic(String folder, String id, ComicType type) {
+    _validateFolderTable(folder);
     var res = _db.select("""
       select * from "$folder"
       where id == ? and type == ?;
@@ -605,6 +642,7 @@ class LocalFavoritesManager with ChangeNotifier {
   /// return true if success, false if already exists
   bool addComic(String folder, FavoriteItem comic,
       [int? order, String? updateTime]) {
+    _validateFolderTable(folder);
     if (!existsFolder(folder)) {
       throw Exception("Folder does not exists");
     }
@@ -667,11 +705,16 @@ class LocalFavoritesManager with ChangeNotifier {
 
   void moveFavorite(
       String sourceFolder, String targetFolder, String id, ComicType type) {
+    _validateFolderTable(sourceFolder);
+    _validateFolderTable(targetFolder);
     if (!existsFolder(sourceFolder)) {
       throw Exception("Source folder does not exist");
     }
     if (!existsFolder(targetFolder)) {
       throw Exception("Target folder does not exist");
+    }
+    if (sourceFolder == targetFolder) {
+      return;
     }
 
     var res = _db.select("""
@@ -683,28 +726,43 @@ class LocalFavoritesManager with ChangeNotifier {
       return;
     }
 
-    _db.execute("""
-      insert into "$targetFolder" (id, name, author, type, tags, cover_path, time, display_order)
-      select id, name, author, type, tags, cover_path, time, ?
-      from "$sourceFolder"
-      where id == ? and type == ?;
-    """, [minValue(targetFolder) - 1, id, type.value]);
+    _db.execute("BEGIN TRANSACTION");
+    try {
+      _db.execute("""
+        insert into "$targetFolder" (id, name, author, type, tags, cover_path, time, translated_tags, display_order)
+        select id, name, author, type, tags, cover_path, time, translated_tags, ?
+        from "$sourceFolder"
+        where id == ? and type == ?;
+      """, [minValue(targetFolder) - 1, id, type.value]);
 
-    _db.execute("""
-    delete from "$sourceFolder"
-    where id == ? and type == ?;
-  """, [id, type.value]);
+      _db.execute("""
+        delete from "$sourceFolder"
+        where id == ? and type == ?;
+      """, [id, type.value]);
+    } catch (e) {
+      Log.error("Move Favorite", e.toString());
+      _db.execute("ROLLBACK");
+      rethrow;
+    }
+    _db.execute("COMMIT");
 
+    counts[targetFolder] = count(targetFolder);
+    counts[sourceFolder] = count(sourceFolder);
     notifyListeners();
   }
 
   void batchMoveFavorites(
       String sourceFolder, String targetFolder, List<FavoriteItem> items) {
+    _validateFolderTable(sourceFolder);
+    _validateFolderTable(targetFolder);
     if (!existsFolder(sourceFolder)) {
       throw Exception("Source folder does not exist");
     }
     if (!existsFolder(targetFolder)) {
       throw Exception("Target folder does not exist");
+    }
+    if (sourceFolder == targetFolder) {
+      return;
     }
 
     _db.execute("BEGIN TRANSACTION");
@@ -712,8 +770,8 @@ class LocalFavoritesManager with ChangeNotifier {
     try {
       for (var item in items) {
         _db.execute("""
-          insert or ignore into "$targetFolder" (id, name, author, type, tags, cover_path, time, display_order)
-          select id, name, author, type, tags, cover_path, time, ?
+          insert or ignore into "$targetFolder" (id, name, author, type, tags, cover_path, time, translated_tags, display_order)
+          select id, name, author, type, tags, cover_path, time, translated_tags, ?
           from "$sourceFolder"
           where id == ? and type == ?;
         """, [displayOrder, item.id, item.type.value]);
@@ -725,7 +783,6 @@ class LocalFavoritesManager with ChangeNotifier {
 
         displayOrder++;
       }
-      notifyListeners();
     } catch (e) {
       Log.error("Batch Move Favorites", e.toString());
       _db.execute("ROLLBACK");
@@ -743,11 +800,16 @@ class LocalFavoritesManager with ChangeNotifier {
 
   void batchCopyFavorites(
       String sourceFolder, String targetFolder, List<FavoriteItem> items) {
+    _validateFolderTable(sourceFolder);
+    _validateFolderTable(targetFolder);
     if (!existsFolder(sourceFolder)) {
       throw Exception("Source folder does not exist");
     }
     if (!existsFolder(targetFolder)) {
       throw Exception("Target folder does not exist");
+    }
+    if (sourceFolder == targetFolder) {
+      return;
     }
 
     _db.execute("BEGIN TRANSACTION");
@@ -755,15 +817,14 @@ class LocalFavoritesManager with ChangeNotifier {
     try {
       for (var item in items) {
         _db.execute("""
-          insert or ignore into "$targetFolder" (id, name, author, type, tags, cover_path, time, display_order)
-          select id, name, author, type, tags, cover_path, time, ?
+          insert or ignore into "$targetFolder" (id, name, author, type, tags, cover_path, time, translated_tags, display_order)
+          select id, name, author, type, tags, cover_path, time, translated_tags, ?
           from "$sourceFolder"
           where id == ? and type == ?;
         """, [displayOrder, item.id, item.type.value]);
 
         displayOrder++;
       }
-      notifyListeners();
     } catch (e) {
       Log.error("Batch Copy Favorites", e.toString());
       _db.execute("ROLLBACK");
@@ -781,6 +842,7 @@ class LocalFavoritesManager with ChangeNotifier {
 
   /// delete a folder
   void deleteFolder(String name) {
+    _validateFolderTable(name);
     _db.execute("""
       drop table "$name";
     """);
@@ -794,6 +856,7 @@ class LocalFavoritesManager with ChangeNotifier {
   }
 
   void deleteComicWithId(String folder, String id, ComicType type) {
+    _validateFolderTable(folder);
     LocalFavoriteImageProvider.delete(id, type.value);
     _db.execute("""
       delete from "$folder"
@@ -809,6 +872,7 @@ class LocalFavoritesManager with ChangeNotifier {
   }
 
   void batchDeleteComics(String folder, List<FavoriteItem> comics) {
+    _validateFolderTable(folder);
     _db.execute("BEGIN TRANSACTION");
     try {
       for (var comic in comics) {
@@ -853,8 +917,8 @@ class LocalFavoritesManager with ChangeNotifier {
       _db.execute("ROLLBACK");
       return;
     }
-    initCounts();
     _db.execute("COMMIT");
+    initCounts();
     for (var comic in comics) {
       var hash = comic.id.hashCode ^ comic.type.value;
       _hashedIds.remove(hash);
@@ -886,6 +950,7 @@ class LocalFavoritesManager with ChangeNotifier {
   }
 
   void reorder(List<FavoriteItem> newFolder, String folder) async {
+    _validateFolderTable(folder);
     if (!existsFolder(folder)) {
       throw Exception("Failed to reorder: folder not found");
     }
@@ -913,11 +978,13 @@ class LocalFavoritesManager with ChangeNotifier {
   }
 
   void rename(String before, String after) {
+    _validateFolderTable(before);
+    _validateFolderTable(after);
+    if (!existsFolder(before)) {
+      throw "Folder does not exist!";
+    }
     if (existsFolder(after)) {
       throw "Name already exists!";
-    }
-    if (after.contains('"')) {
-      throw "Invalid name";
     }
     _db.execute("""
       ALTER TABLE "$before"
@@ -985,6 +1052,7 @@ class LocalFavoritesManager with ChangeNotifier {
   }
 
   List<FavoriteItem> searchInFolder(String folder, String keyword) {
+    _validateFolderTable(folder);
     var keywordList = keyword.split(" ");
     keyword = keywordList.first;
     keyword = "%$keyword%";
@@ -1013,14 +1081,13 @@ class LocalFavoritesManager with ChangeNotifier {
 
   List<FavoriteItem> search(String keyword) {
     var keywordList = keyword.split(" ");
-    keyword = keywordList.first;
+    var pattern = "%${keywordList.first}%";
     var comics = <FavoriteItem>{};
     for (var table in folderNames) {
-      keyword = "%$keyword%";
       var res = _db.select("""
         SELECT * FROM "$table" 
         WHERE name LIKE ? OR author LIKE ? OR tags LIKE ? OR translated_tags LIKE ?;
-      """, [keyword, keyword, keyword, keyword]);
+      """, [pattern, pattern, pattern, pattern]);
       for (var comic in res) {
         comics.add(FavoriteItem.fromRow(comic));
       }
@@ -1054,12 +1121,14 @@ class LocalFavoritesManager with ChangeNotifier {
     }).toList();
   }
 
-  void editTags(String id, String folder, List<String> tags) {
+  void editTags(String id, ComicType type, String folder, List<String> tags) {
+    _validateFolderTable(folder);
+    var translatedTags = _translateTags(tags);
     _db.execute("""
         update "$folder"
-        set tags = ?
-        where id == ?;
-      """, [tags.join(","), id]);
+        set tags = ?, translated_tags = ?
+        where id == ? and type == ?;
+      """, [tags.join(","), translatedTags, id, type.value]);
     notifyListeners();
   }
 
@@ -1069,15 +1138,18 @@ class LocalFavoritesManager with ChangeNotifier {
   }
 
   void updateInfo(String folder, FavoriteItem comic, [bool notify = true]) {
+    _validateFolderTable(folder);
+    var translatedTags = _translateTags(comic.tags);
     _db.execute("""
       update "$folder"
-      set name = ?, author = ?, cover_path = ?, tags = ?
+      set name = ?, author = ?, cover_path = ?, tags = ?, translated_tags = ?
       where id == ? and type == ?;
     """, [
       comic.name,
       comic.author,
       comic.coverPath,
       comic.tags.join(","),
+      translatedTags,
       comic.id,
       comic.type.value
     ]);
@@ -1087,6 +1159,7 @@ class LocalFavoritesManager with ChangeNotifier {
   }
 
   String folderToJson(String folder) {
+    _validateFolderTable(folder);
     var res = _db.select("""
       select * from "$folder";
     """);
@@ -1100,7 +1173,7 @@ class LocalFavoritesManager with ChangeNotifier {
   void fromJson(String json) {
     var data = jsonDecode(json);
     var folder = data["name"];
-    if (folder == null || folder is! String) {
+    if (folder == null || folder is! String || !isValidFolderName(folder)) {
       throw "Invalid data";
     }
     if (existsFolder(folder)) {
@@ -1121,6 +1194,7 @@ class LocalFavoritesManager with ChangeNotifier {
   }
 
   void prepareTableForFollowUpdates(String table, [bool clearData = true]) {
+    _validateFolderTable(table);
     // check if the table has the column "last_update_time" "has_new_update" "last_check_time"
     var columns = _db.select("""
       pragma table_info("$table");
@@ -1157,6 +1231,7 @@ class LocalFavoritesManager with ChangeNotifier {
     ComicType type,
     String updateTime,
   ) {
+    _validateFolderTable(folder);
     var oldTime = _db.select("""
       select last_update_time from "$folder"
       where id == ? and type == ?;
@@ -1180,6 +1255,7 @@ class LocalFavoritesManager with ChangeNotifier {
     String id,
     ComicType type,
   ) {
+    _validateFolderTable(folder);
     _db.execute("""
       update "$folder"
       set last_check_time = ?
@@ -1188,6 +1264,7 @@ class LocalFavoritesManager with ChangeNotifier {
   }
 
   int countUpdates(String folder) {
+    _validateFolderTable(folder);
     return _db.select("""
       select count(*) as c from "$folder"
       where has_new_update == 1;
@@ -1195,7 +1272,7 @@ class LocalFavoritesManager with ChangeNotifier {
   }
 
   List<FavoriteItemWithUpdateInfo> getUpdates(String folder) {
-    if (!existsFolder(folder)) {
+    if (!isValidFolderName(folder) || !existsFolder(folder)) {
       return [];
     }
     var res = _db.select("""
@@ -1215,7 +1292,7 @@ class LocalFavoritesManager with ChangeNotifier {
   }
 
   List<FavoriteItemWithUpdateInfo> getComicsWithUpdatesInfo(String folder) {
-    if (!existsFolder(folder)) {
+    if (!isValidFolderName(folder) || !existsFolder(folder)) {
       return [];
     }
     var res = _db.select("""
@@ -1235,7 +1312,9 @@ class LocalFavoritesManager with ChangeNotifier {
 
   void markAsRead(String id, ComicType type) {
     var folder = appdata.settings['followUpdatesFolder'];
-    if (!existsFolder(folder)) {
+    if (folder is! String ||
+        !isValidFolderName(folder) ||
+        !existsFolder(folder)) {
       return;
     }
     _db.execute("""

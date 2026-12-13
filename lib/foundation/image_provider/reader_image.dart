@@ -152,6 +152,8 @@ class ReaderImageProvider
     return imageBytes!;
   }
 
+  static final Map<String, Future<List<String>?>> _inflightChapterPages = {};
+
   /// Maps a missing local page file back to its network image url.
   ///
   /// Downloaded pages are stored with their zero-based page index as the file
@@ -163,10 +165,20 @@ class ReaderImageProvider
     if (source?.loadComicPages == null) return null;
     var pageIndex = int.tryParse(file.name.split('.').first);
     if (pageIndex == null) return null;
-    var res = await source!.loadComicPages!(cid, eid == '0' ? null : eid);
-    if (res.error) return null;
-    var pages = res.data;
-    if (pageIndex < 0 || pageIndex >= pages.length) return null;
+    final chapterKey = "$sourceKey@$cid@$eid";
+    final pagesFuture = _inflightChapterPages.putIfAbsent(chapterKey, () async {
+      try {
+        var res = await source!.loadComicPages!(cid, eid == '0' ? null : eid);
+        if (res.error) return null;
+        return res.data;
+      } finally {
+        _inflightChapterPages.remove(chapterKey);
+      }
+    });
+    var pages = await pagesFuture;
+    if (pages == null || pageIndex < 0 || pageIndex >= pages.length) {
+      return null;
+    }
     return pages[pageIndex];
   }
 
@@ -177,4 +189,9 @@ class ReaderImageProvider
 
   @override
   String get key => "$imageKey@$sourceKey@$cid@$eid@$enableResize";
+
+  @override
+  String? get diskCacheKey => imageKey.startsWith('file://')
+      ? null
+      : ImageDownloader.comicImageCacheKey(imageKey, sourceKey, cid, eid);
 }

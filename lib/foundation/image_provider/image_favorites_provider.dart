@@ -1,4 +1,5 @@
 import 'dart:async' show Future, StreamController;
+import 'dart:convert';
 import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
@@ -64,8 +65,17 @@ class ImageFavoritesProvider
     return image;
   }
 
+  static String cacheKeyFor(ImageFavorite imageFavorite) {
+    return "ImageFavorites ${imageFavorite.imageKey}@${imageFavorite.sourceKey}@${imageFavorite.id}@${imageFavorite.eid}";
+  }
+
+  static String _cacheFileName(String cacheKey) {
+    return md5.convert(utf8.encode(cacheKey)).toString();
+  }
+
   Future<void> writeToCache(Uint8List image) async {
-    var fileName = md5.convert(key.codeUnits).toString();
+    if (image.isEmpty) return;
+    var fileName = _cacheFileName(key);
     var file = File(FilePath.join(App.cachePath, 'image_favorites', fileName));
     if (!file.existsSync()) {
       file.createSync(recursive: true);
@@ -74,17 +84,22 @@ class ImageFavoritesProvider
   }
 
   Future<Uint8List?> readFromCache() async {
-    var fileName = md5.convert(key.codeUnits).toString();
+    var fileName = _cacheFileName(key);
     var file = File(FilePath.join(App.cachePath, 'image_favorites', fileName));
     if (!file.existsSync()) {
       return null;
     }
-    return await file.readAsBytes();
+    var data = await file.readAsBytes();
+    if (data.isEmpty) {
+      await file.deleteIgnoreError();
+      return null;
+    }
+    return data;
   }
 
   /// Delete a image favorite cache
   static Future<void> deleteFromCache(ImageFavorite imageFavorite) async {
-    var fileName = md5.convert(imageFavorite.imageKey.codeUnits).toString();
+    var fileName = _cacheFileName(cacheKeyFor(imageFavorite));
     var file = File(FilePath.join(App.cachePath, 'image_favorites', fileName));
     if (file.existsSync()) {
       await file.delete();
@@ -92,8 +107,8 @@ class ImageFavoritesProvider
   }
 
   Future<Uint8List?> getImageFromLocal() async {
-    var localComic =
-        LocalManager().find(sourceKey, ComicType.fromKey(sourceKey));
+    final comicType = ComicType.fromKey(sourceKey);
+    var localComic = LocalManager().find(cid, comicType);
     if (localComic == null) {
       return null;
     }
@@ -101,13 +116,26 @@ class ImageFavoritesProvider
     if (epIndex == -1 && localComic.hasChapters) {
       return null;
     }
-    var images = await LocalManager().getImages(
-      sourceKey,
-      ComicType.fromKey(sourceKey),
-      epIndex,
-    );
-    var data = await File(images[page]).readAsBytes();
-    return data;
+    final ep = localComic.hasChapters ? epIndex + 1 : 1;
+    List<String> images;
+    try {
+      images = await LocalManager().getImages(cid, comicType, ep);
+    } catch (_) {
+      return null;
+    }
+    final pageIndex = page - 1;
+    if (pageIndex < 0 || pageIndex >= images.length) {
+      return null;
+    }
+    final imagePath = images[pageIndex].startsWith('file://')
+        ? images[pageIndex].substring(7)
+        : images[pageIndex];
+    final file = File(imagePath);
+    if (!await file.exists()) {
+      return null;
+    }
+    var data = await file.readAsBytes();
+    return data.isEmpty ? null : data;
   }
 
   Future<Uint8List> getImageFromNetwork(
@@ -150,6 +178,5 @@ class ImageFavoritesProvider
   }
 
   @override
-  String get key =>
-      "ImageFavorites ${imageFavorite.imageKey}@${imageFavorite.sourceKey}@${imageFavorite.id}@${imageFavorite.eid}";
+  String get key => cacheKeyFor(imageFavorite);
 }

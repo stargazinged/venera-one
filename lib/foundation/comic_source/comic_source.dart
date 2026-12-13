@@ -7,6 +7,7 @@ import 'dart:math' as math;
 
 import 'package:flutter/widgets.dart';
 import 'package:flutter_qjs/flutter_qjs.dart';
+import 'package:path/path.dart' as p;
 import 'package:venera/foundation/app.dart';
 import 'package:venera/foundation/comic_type.dart';
 import 'package:venera/foundation/history.dart';
@@ -98,6 +99,12 @@ class ComicSourceManager with ChangeNotifier, Init {
   void updateAvailableUpdates(Map<String, String> updates) {
     _availableUpdates.addAll(updates);
     notifyListeners();
+  }
+
+  void removeAvailableUpdate(String key) {
+    if (_availableUpdates.remove(key) != null) {
+      notifyListeners();
+    }
   }
 
   Map<String, String> get availableUpdates => Map.from(_availableUpdates);

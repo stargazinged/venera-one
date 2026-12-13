@@ -29,6 +29,8 @@ class FileDownloader {
 
   bool _canceled = false;
 
+  Timer? _progressTimer;
+
   late List<_DownloadBlock> _blocks;
 
   Future<void> _writeStatus() async {
@@ -117,7 +119,12 @@ class FileDownloader {
       // get file size
       await _createTasks();
 
-      if (_canceled) return;
+      if (_canceled) {
+        if (!resultStream.isClosed) {
+          resultStream.close();
+        }
+        return;
+      }
 
       // check if file is downloaded
       if (_currentBytes >= _fileSize) {
@@ -130,9 +137,12 @@ class FileDownloader {
 
       _reportStatus(resultStream);
 
-      Timer.periodic(const Duration(seconds: 1), (timer) {
-        if (_canceled || _currentBytes >= _fileSize) {
+      _progressTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
+        if (_canceled || _currentBytes >= _fileSize || resultStream.isClosed) {
           timer.cancel();
+          if (identical(_progressTimer, timer)) {
+            _progressTimer = null;
+          }
           return;
         }
         resultStream.add(DownloadingStatus(
@@ -142,29 +152,48 @@ class FileDownloader {
 
       // start downloading
       await _scheduleDownload();
+      _progressTimer?.cancel();
+      _progressTimer = null;
       if (_canceled) {
-        resultStream.close();
+        if (!resultStream.isClosed) {
+          resultStream.close();
+        }
         return;
       }
-      await _file!.close();
+      await _file?.close();
       _file = null;
-      await File("$savePath.download").delete();
+      final statusFile = File("$savePath.download");
+      if (await statusFile.exists()) {
+        await statusFile.delete();
+      }
 
       // check if download is finished
       if (_currentBytes < _fileSize) {
-        resultStream
-            .addError(Exception("Download failed: Expected $_fileSize bytes, "
-                "but only $_currentBytes bytes downloaded."));
-        resultStream.close();
+        if (!resultStream.isClosed) {
+          resultStream
+              .addError(Exception("Download failed: Expected $_fileSize bytes, "
+                  "but only $_currentBytes bytes downloaded."));
+          resultStream.close();
+        }
+        return;
       }
 
-      resultStream.add(DownloadingStatus(_currentBytes, _fileSize, 0, true));
-      resultStream.close();
+      if (!resultStream.isClosed) {
+        resultStream.add(DownloadingStatus(_currentBytes, _fileSize, 0, true));
+        resultStream.close();
+      }
     } catch (e, s) {
+      _progressTimer?.cancel();
+      _progressTimer = null;
       await _file?.close();
       _file = null;
-      resultStream.addError(e, s);
-      resultStream.close();
+      if (!resultStream.isClosed) {
+        resultStream.addError(e, s);
+        resultStream.close();
+      }
+    } finally {
+      _progressTimer?.cancel();
+      _progressTimer = null;
     }
   }
 
@@ -183,8 +212,10 @@ class FileDownloader {
       }
       block.downloading = true;
       var task = _fetchBlock(block);
-      task.then((value) => tasks.remove(task), onError: (e) {
-        if(_canceled) return;
+      task.then<void>((value) {
+        tasks.remove(task);
+      }, onError: (Object e) {
+        if (_canceled) return;
         throw e;
       });
       tasks.add(task);
@@ -221,28 +252,38 @@ class FileDownloader {
       buffer.addAll(data);
       if (buffer.length > 16 * 1024) {
         if (_isWriting) continue;
-        _currentBytes += buffer.length;
         _isWriting = true;
-        await _file!.setPosition(start + block.downloadedBytes);
-        await _file!.writeFrom(buffer);
-        block.downloadedBytes += buffer.length;
-        buffer.clear();
-        await _writeStatus();
-        _isWriting = false;
+        try {
+          if (_canceled || _file == null) return;
+          await _file!.setPosition(start + block.downloadedBytes);
+          await _file!.writeFrom(buffer);
+          _currentBytes += buffer.length;
+          block.downloadedBytes += buffer.length;
+          buffer.clear();
+          await _writeStatus();
+        } finally {
+          _isWriting = false;
+        }
       }
     }
 
     if (buffer.isNotEmpty) {
       while (_isWriting) {
+        if (_canceled) return;
         await Future.delayed(const Duration(milliseconds: 10));
       }
+      if (_canceled || _file == null) return;
       _isWriting = true;
-      _currentBytes += buffer.length;
-      await _file!.setPosition(start + block.downloadedBytes);
-      await _file!.writeFrom(buffer);
-      block.downloadedBytes += buffer.length;
-      await _writeStatus();
-      _isWriting = false;
+      try {
+        if (_canceled || _file == null) return;
+        await _file!.setPosition(start + block.downloadedBytes);
+        await _file!.writeFrom(buffer);
+        _currentBytes += buffer.length;
+        block.downloadedBytes += buffer.length;
+        await _writeStatus();
+      } finally {
+        _isWriting = false;
+      }
     }
 
     block.downloading = false;
@@ -250,6 +291,8 @@ class FileDownloader {
 
   Future<void> stop() async {
     _canceled = true;
+    _progressTimer?.cancel();
+    _progressTimer = null;
     await _file?.close();
     _file = null;
   }

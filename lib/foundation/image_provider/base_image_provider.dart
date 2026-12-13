@@ -49,13 +49,41 @@ abstract class BaseImageProvider<T extends BaseImageProvider<T>>
     );
   }
 
+  static bool isNonTransientError(String msg) {
+    return msg.contains("Invalid Status Code: 404") ||
+        msg.contains("Invalid Status Code: 403") ||
+        msg.contains("Comic not found") ||
+        msg.contains("Cover not found") ||
+        msg.contains("Error: File not found.") ||
+        msg.contains("PathNotFoundException") ||
+        msg.contains("No such file or directory");
+  }
+
+  static bool isTransientError(String msg) {
+    return msg.contains("handshake") ||
+        msg.contains("tls handshake") ||
+        msg.contains("UnexpectedEof") ||
+        msg.contains("RhttpConnectionException") ||
+        msg.contains("RhttpTimeoutException") ||
+        msg.contains("Connection error") ||
+        msg.contains("timed out");
+  }
+
+  static int maxRetriesForError(String msg) {
+    return isTransientError(msg) ? 5 : 3;
+  }
+
+  static int retryDelaySeconds(int attempt) {
+    return min(1 << attempt, 8);
+  }
+
   Future<ui.Codec> _loadBufferAsync(
     T key,
     StreamController<ImageChunkEvent> chunkEvents,
     ImageDecoderCallback decode,
   ) async {
     try {
-      int retryTime = 1;
+      int attempt = 0;
 
       bool stop = false;
 
@@ -76,36 +104,16 @@ abstract class BaseImageProvider<T extends BaseImageProvider<T>>
           rethrow;
         } catch (e) {
           final msg = e.toString();
-          if (msg.contains("Invalid Status Code: 404")) {
+          if (isNonTransientError(msg)) {
             rethrow;
           }
-          if (msg.contains("Invalid Status Code: 403")) {
+          final maxRetries = maxRetriesForError(msg);
+          if (attempt >= maxRetries || stop) {
             rethrow;
           }
-          // Local / missing comic errors are not transient.
-          if (msg.contains("Comic not found") ||
-              msg.contains("Cover not found") ||
-              msg.contains("PathNotFoundException") ||
-              msg.contains("No such file or directory")) {
-            rethrow;
-          }
-          // Transient TLS / connection / timeout — retry with backoff.
-          if (msg.contains("handshake") ||
-              msg.contains("tls handshake") ||
-              msg.contains("UnexpectedEof") ||
-              msg.contains("RhttpConnectionException") ||
-              msg.contains("RhttpTimeoutException") ||
-              msg.contains("Connection error") ||
-              msg.contains("timed out")) {
-            if (retryTime < 5) {
-              retryTime = 5;
-            }
-          }
-          retryTime <<= 1;
-          if (retryTime > (1 << 3) || stop) {
-            rethrow;
-          }
-          await Future.delayed(Duration(seconds: retryTime));
+          final delaySeconds = retryDelaySeconds(attempt);
+          attempt++;
+          await Future.delayed(Duration(seconds: delaySeconds));
         }
       }
 
@@ -124,15 +132,20 @@ abstract class BaseImageProvider<T extends BaseImageProvider<T>>
           getTargetSize: enableResize ? _getTargetSize : null,
         );
       } catch (e) {
-        await CacheManager().delete(this.key);
+        final cacheKey = diskCacheKey;
+        if (cacheKey != null) {
+          await CacheManager().delete(cacheKey);
+        }
         if (data.length < 2 * 1024) {
           // data is too short, it's likely that the data is text, not image
+          String? text;
           try {
-            var text =
-                const Utf8Codec(allowMalformed: false).decoder.convert(data);
+            text = const Utf8Codec(allowMalformed: false).decoder.convert(data);
+          } catch (_) {
+            // Not valid UTF-8 text; rethrow original decode error below.
+          }
+          if (text != null) {
             throw Exception("Expected image data, but got text: $text");
-          } catch (e) {
-            // ignore
           }
         }
         rethrow;
@@ -156,6 +169,10 @@ abstract class BaseImageProvider<T extends BaseImageProvider<T>>
   );
 
   String get key;
+
+  /// The disk cache key used in [CacheManager], or null if this provider does
+  /// not store its payload in [CacheManager].
+  String? get diskCacheKey => null;
 
   @override
   bool operator ==(Object other) {

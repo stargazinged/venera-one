@@ -29,6 +29,9 @@ class CookieJarSql {
         PRIMARY KEY (name, domain, path)
       );
     ''');
+    _db.execute('''
+      CREATE INDEX IF NOT EXISTS idx_cookies_domain ON cookies (domain);
+    ''');
   }
 
   void saveFromResponse(Uri uri, List<Cookie> cookies) {

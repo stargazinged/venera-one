@@ -59,8 +59,9 @@ class JsEngine with _JSEngineApi, JsUiApi, Init {
   Dio? _dio;
 
   static void reset() {
+    final old = _cache;
     _cache = null;
-    _cache?.dispose();
+    old?.dispose();
     JsEngine().init();
   }
 
@@ -133,8 +134,8 @@ class JsEngine with _JSEngineApi, JsUiApi, Init {
           case 'save_data':
             String key = message["key"];
             String dataKey = message["data_key"];
-            if (dataKey == 'setting') {
-              throw "setting is not allowed to be saved";
+            if (dataKey == 'setting' || dataKey == 'settings') {
+              throw "$dataKey is not allowed to be saved";
             }
             var data = message["data"];
             var source = ComicSource.find(key)!;
@@ -221,6 +222,7 @@ class JsEngine with _JSEngineApi, JsUiApi, Init {
   Future<Map<String, dynamic>> _http(Map<String, dynamic> req) async {
     Response? response;
     String? error;
+    Dio? tempDio;
 
     try {
       var headers = Map<String, dynamic>.from(req["headers"] ?? {});
@@ -230,10 +232,11 @@ class JsEngine with _JSEngineApi, JsUiApi, Init {
       }
       var dio = _dio;
       if (headers['http_client'] == "dart:io") {
-        dio = Dio(BaseOptions(
+        tempDio = Dio(BaseOptions(
           responseType: ResponseType.plain,
           validateStatus: (status) => true,
         ));
+        dio = tempDio;
         var proxy = await getProxy();
         dio.httpClientAdapter = IOHttpClientAdapter(
           createHttpClient: () {
@@ -258,6 +261,8 @@ class JsEngine with _JSEngineApi, JsUiApi, Init {
       );
     } catch (e) {
       error = e.toString();
+    } finally {
+      tempDio?.close();
     }
 
     Map<String, String> headers = {};

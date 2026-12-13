@@ -24,18 +24,24 @@ Future<String?> _getProxy() async {
   }
   if (appdata.settings['proxy'] != "system") return appdata.settings['proxy'];
 
-  String res;
+  String? res;
   if (!App.isLinux) {
     const channel = MethodChannel("venera/method_channel");
     try {
-      res = await channel.invokeMethod("getProxy");
+      res = await channel.invokeMethod<String>("getProxy");
     } catch (e) {
       return null;
     }
   } else {
     res = "No Proxy";
   }
-  if (res == "No Proxy") return null;
+  return parseSystemProxy(res);
+}
+
+String? parseSystemProxy(String? raw) {
+  if (raw == null) return null;
+  var res = raw.trim();
+  if (res.isEmpty || res == "No Proxy") return null;
 
   if (res.contains(";")) {
     var proxies = res.split(";");
@@ -48,7 +54,7 @@ Future<String?> _getProxy() async {
   }
 
   final RegExp regex = RegExp(
-    r'^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}:\d+$',
+    r'^(?:(?:https?|socks5h?)://)?(?:\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}|localhost):\d+$',
     caseSensitive: false,
     multiLine: false,
   );

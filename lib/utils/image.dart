@@ -26,17 +26,20 @@ class Image {
     var codec = await ui.instantiateImageCodec(data);
     var frame = await codec.getNextFrame();
     codec.dispose();
-    var info = await frame.image.toByteData(format: ui.ImageByteFormat.rawStraightRgba);
-    if (info == null) {
-      throw Exception('Failed to decode image');
+    try {
+      var info = await frame.image
+          .toByteData(format: ui.ImageByteFormat.rawStraightRgba);
+      if (info == null) {
+        throw Exception('Failed to decode image');
+      }
+      return Image(
+        info.buffer.asUint32List(),
+        frame.image.width,
+        frame.image.height,
+      );
+    } finally {
+      frame.image.dispose();
     }
-    var image = Image(
-      info.buffer.asUint32List(),
-      frame.image.width,
-      frame.image.height,
-    );
-    frame.image.dispose();
-    return image;
   }
 
   Color getPixelAtIndex(int index) {
@@ -213,6 +216,13 @@ class JsEngine {
     return _engine!.evaluate(js, name: name);
   }
 
+  void dispose() {
+    _engine?.close();
+    _engine?.port.close();
+    _engine = null;
+    images.clear();
+  }
+
   var images = <int, Image>{};
 
   int _key = 0;
@@ -303,20 +313,24 @@ Future<Uint8List> modifyImageWithScript(Uint8List data, String script) async {
     var initJs = await rootBundle.loadString('assets/init.js');
     return await Isolate.run(() {
       var jsEngine = JsEngine();
-      jsEngine.runCode(initJs, '<init>');
-      jsEngine.runCode(script);
-      var key = jsEngine.setImage(image);
-      var res = jsEngine.runCode('''
-        let func = () => {
-          let image = new Image($key);
-          let result = modifyImage(image);
-          return result.key;
-        }
-        func();
-      ''');
-      var newImage = jsEngine.images[res];
-      var data = newImage!.encodePng();
-      return Uint8List.fromList(data);
+      try {
+        jsEngine.runCode(initJs, '<init>');
+        jsEngine.runCode(script);
+        var key = jsEngine.setImage(image);
+        var res = jsEngine.runCode('''
+          let func = () => {
+            let image = new Image($key);
+            let result = modifyImage(image);
+            return result.key;
+          }
+          func();
+        ''');
+        var newImage = jsEngine.images[res];
+        var data = newImage!.encodePng();
+        return Uint8List.fromList(data);
+      } finally {
+        jsEngine.dispose();
+      }
     });
   } finally {
     _tasksCount--;

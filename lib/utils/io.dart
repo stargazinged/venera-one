@@ -130,6 +130,20 @@ extension DirectoryExtension on Directory {
   }
 }
 
+/// Resolves [childPath] under [baseDir] and verifies that the canonicalized
+/// result remains strictly within [baseDir] (preventing `../` path traversal).
+String safeJoinWithin(String baseDir, String childPath) {
+  if (childPath.contains('\x00')) {
+    throw ArgumentError('Invalid path: contains null byte');
+  }
+  final canonicalBase = p.canonicalize(baseDir);
+  final canonicalTarget = p.canonicalize(p.join(canonicalBase, childPath));
+  if (!p.isWithin(canonicalBase, canonicalTarget)) {
+    throw ArgumentError('Path traversal detected: $childPath');
+  }
+  return canonicalTarget;
+}
+
 /// Sanitize the file name. Remove invalid characters and trim the file name.
 String sanitizeFileName(String fileName, {String? dir, int? maxLength}) {
   while (fileName.endsWith('.')) {
@@ -159,9 +173,12 @@ String sanitizeFileName(String fileName, {String? dir, int? maxLength}) {
 
 /// Copy the **contents** of the source directory to the destination directory.
 Future<void> copyDirectory(Directory source, Directory destination) async {
-  List<FileSystemEntity> contents = source.listSync();
+  List<FileSystemEntity> contents = source.listSync(followLinks: false);
   for (FileSystemEntity content in contents) {
-    String newPath = FilePath.join(destination.path, content.name);
+    if (content is Link) {
+      continue;
+    }
+    String newPath = safeJoinWithin(destination.path, p.basename(content.path));
 
     if (content is File) {
       var resultFile = File(newPath);
@@ -171,7 +188,7 @@ Future<void> copyDirectory(Directory source, Directory destination) async {
     } else if (content is Directory) {
       Directory newDirectory = Directory(newPath);
       newDirectory.createSync();
-      copyDirectory(content.absolute, newDirectory.absolute);
+      await copyDirectory(content.absolute, newDirectory.absolute);
     }
   }
 }
@@ -205,10 +222,12 @@ class DirectoryPicker {
     if (path.startsWith(App.cachePath)) {
       Directory(path).deleteIgnoreError();
     }
-    // iOS only: release transient security-scoped access from the picker.
-    // macOS keeps app-scoped bookmarks for the whole session (and across launches).
+    // Release transient security-scoped access acquired by the directory picker.
+    // On macOS, passing the path ensures only non-bookmarked transient URLs are released.
     if (App.isIOS) {
       _methodChannel.invokeMethod("stopAccessingSecurityScopedResource");
+    } else if (App.isMacOS) {
+      _methodChannel.invokeMethod("stopAccessingSecurityScopedResource", path);
     }
   });
 
@@ -335,10 +354,11 @@ Future<void> saveFile(
   if (data == null && file == null) {
     throw Exception("data and file cannot be null at the same time");
   }
+  final safeFilename = sanitizeFileName(p.basename(filename));
   IO._isSelectingFiles = true;
   try {
     if (data != null) {
-      var cache = FilePath.join(App.cachePath, filename);
+      var cache = safeJoinWithin(App.cachePath, safeFilename);
       if (File(cache).existsSync()) {
         File(cache).deleteSync();
       }
@@ -350,7 +370,7 @@ Future<void> saveFile(
       await FlutterFileDialog.saveFile(params: params);
     } else {
       final result = await file_selector.getSaveLocation(
-        suggestedName: filename,
+        suggestedName: safeFilename,
       );
       if (result != null) {
         var xFile = file_selector.XFile(file!.path);
@@ -408,14 +428,15 @@ class Share {
     required String filename,
     required String mime,
   }) {
+    final safeFilename = sanitizeFileName(p.basename(filename));
     if (!App.isWindows) {
       s.Share.shareXFiles(
         [s.XFile.fromData(data, mimeType: mime)],
-        fileNameOverrides: [filename],
+        fileNameOverrides: [safeFilename],
       );
     } else {
       // write to cache
-      var file = File(FilePath.join(App.cachePath, filename));
+      var file = File(safeJoinWithin(App.cachePath, safeFilename));
       file.writeAsBytesSync(data);
       s.Share.shareXFiles([s.XFile(file.path)]);
     }

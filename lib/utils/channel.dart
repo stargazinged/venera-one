@@ -8,29 +8,31 @@ class Channel<T> {
 
   Channel(this.size) : _queue = Queue<T>();
 
-  Completer? _releaseCompleter;
+  Completer<void>? _releaseCompleter;
 
-  Completer? _pushCompleter;
+  Completer<void>? _pushCompleter;
 
-  var currentSize = 0;
+  int get currentSize => _queue.length;
 
   var isClosed = false;
 
   Future<void> push(T item) async {
-    if (currentSize >= size) {
-      _releaseCompleter ??= Completer();
-      return _releaseCompleter!.future.then((_) {
-        if (isClosed) {
-          return;
-        }
-        _queue.addLast(item);
-        currentSize++;
-      });
+    while (currentSize >= size) {
+      if (isClosed) {
+        return;
+      }
+      _releaseCompleter ??= Completer<void>();
+      await _releaseCompleter!.future;
+    }
+    if (isClosed) {
+      return;
     }
     _queue.addLast(item);
-    currentSize++;
-    _pushCompleter?.complete();
-    _pushCompleter = null;
+    final pushCompleter = _pushCompleter;
+    if (pushCompleter != null && !pushCompleter.isCompleted) {
+      _pushCompleter = null;
+      pushCompleter.complete();
+    }
   }
 
   Future<T?> pop() async {
@@ -38,21 +40,34 @@ class Channel<T> {
       if (isClosed) {
         return null;
       }
-      _pushCompleter ??= Completer();
+      _pushCompleter ??= Completer<void>();
       await _pushCompleter!.future;
     }
     var item = _queue.removeFirst();
-    currentSize--;
-    if (_releaseCompleter != null && currentSize < size) {
-      _releaseCompleter!.complete();
+    final releaseCompleter = _releaseCompleter;
+    if (releaseCompleter != null &&
+        !releaseCompleter.isCompleted &&
+        currentSize < size) {
       _releaseCompleter = null;
+      releaseCompleter.complete();
     }
     return item;
   }
 
   void close() {
+    if (isClosed) {
+      return;
+    }
     isClosed = true;
-    _pushCompleter?.complete();
-    _releaseCompleter?.complete();
+    final pushCompleter = _pushCompleter;
+    _pushCompleter = null;
+    if (pushCompleter != null && !pushCompleter.isCompleted) {
+      pushCompleter.complete();
+    }
+    final releaseCompleter = _releaseCompleter;
+    _releaseCompleter = null;
+    if (releaseCompleter != null && !releaseCompleter.isCompleted) {
+      releaseCompleter.complete();
+    }
   }
 }

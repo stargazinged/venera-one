@@ -56,4 +56,13 @@ class HistoryImageProvider
 
   @override
   String get key => "history${history.id}${history.type.value}";
+
+  @override
+  String? get diskCacheKey => history.cover.contains('/')
+      ? ImageDownloader.thumbnailCacheKey(
+          history.cover,
+          history.type.sourceKey,
+          history.id,
+        )
+      : null;
 }

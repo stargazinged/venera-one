@@ -8,7 +8,7 @@ import 'package:venera/foundation/log.dart';
 class JSPool {
   static final int _maxInstances = 4;
   final List<IsolateJsEngine> _instances = [];
-  bool _isInitializing = false;
+  Future<void>? _initFuture;
 
   static final JSPool _singleton = JSPool._internal();
   factory JSPool() {
@@ -16,15 +16,22 @@ class JSPool {
   }
   JSPool._internal();
 
-  Future<void> init() async {
-    if (_isInitializing) return;
-    _isInitializing = true;
+  Future<void> init() {
+    if (_instances.isNotEmpty) {
+      return Future.value();
+    }
+    return _initFuture ??= _doInit().catchError((Object e, StackTrace s) {
+      _initFuture = null;
+      Error.throwWithStackTrace(e, s);
+    });
+  }
+
+  Future<void> _doInit() async {
     var jsInitBuffer = await rootBundle.load("assets/init.js");
     var jsInit = jsInitBuffer.buffer.asUint8List();
     for (int i = 0; i < _maxInstances; i++) {
       _instances.add(IsolateJsEngine(jsInit));
     }
-    _isInitializing = false;
   }
 
   Future<dynamic> execute(String jsFunction, List<dynamic> args) async {
@@ -63,7 +70,16 @@ class IsolateJsEngine {
   IsolateJsEngine(Uint8List jsInit) {
     _receivePort = ReceivePort();
     _receivePort!.listen(_onMessage);
-    Isolate.spawn(_run, _IsolateJsEngineInitParam(_receivePort!.sendPort, jsInit));
+    Isolate.spawn(
+      _run,
+      _IsolateJsEngineInitParam(_receivePort!.sendPort, jsInit),
+    ).then((isolate) {
+      if (_isClosed) {
+        isolate.kill(priority: Isolate.immediate);
+      } else {
+        _isolate = isolate;
+      }
+    });
   }
 
   void _onMessage(dynamic message) {
@@ -123,6 +139,9 @@ class IsolateJsEngine {
       throw Exception("IsolateJsEngine is closed.");
     }
     while (_sendPort == null) {
+      if (_isClosed) {
+        throw Exception("IsolateJsEngine is closed.");
+      }
       await Future.delayed(const Duration(milliseconds: 10));
     }
     final completer = Completer<dynamic>();

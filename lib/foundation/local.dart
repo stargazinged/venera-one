@@ -112,6 +112,7 @@ class LocalComic with HistoryMixin implements Comic {
     if (downloadedChapters.isNotEmpty && chapters != null) {
       final chapters = this.chapters!;
       if (chapters.isGrouped) {
+        outer:
         for (int i = 0; i < chapters.groupCount; i++) {
           var group = chapters.getGroupByIndex(i);
           var keys = group.keys.toList();
@@ -120,7 +121,7 @@ class LocalComic with HistoryMixin implements Comic {
             if (downloadedChapters.contains(chapterId)) {
               firstDownloadedChapter = j + 1;
               firstDownloadedChapterGroup = i + 1;
-              break;
+              break outer;
             }
           }
         }
@@ -282,9 +283,6 @@ class LocalManager with ChangeNotifier {
   }
 
   Future<void> _checkPathValidation() async {
-    // Re-acquire sandbox access before testing (macOS).
-    await _restoreSecurityScopedAccess();
-
     var testFile = File(FilePath.join(path, 'venera_test'));
     try {
       testFile.createSync();
@@ -385,10 +383,10 @@ class LocalManager with ChangeNotifier {
 
   Future<void> add(LocalComic comic, [String? id]) async {
     var old = find(id ?? comic.id, comic.comicType);
-    var downloaded = comic.downloadedChapters;
-    if (old != null) {
-      downloaded.addAll(old.downloadedChapters);
-    }
+    final downloaded = <String>{
+      ...comic.downloadedChapters,
+      if (old != null) ...old.downloadedChapters,
+    }.toList();
     _db.execute(
       'INSERT OR REPLACE INTO comics VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);',
       [
@@ -671,9 +669,16 @@ class LocalManager with ChangeNotifier {
       try {
         var tasks = jsonDecode(file.readAsStringSync());
         for (var e in tasks) {
-          var task = DownloadTask.fromJson(e);
-          if (task != null) {
-            downloadingTasks.add(task);
+          try {
+            var task = DownloadTask.fromJson(e);
+            if (task != null) {
+              downloadingTasks.add(task);
+            }
+          } catch (taskError) {
+            Log.warning(
+              "LocalManager",
+              "Skipped invalid downloading task: $taskError",
+            );
           }
         }
       } catch (e) {
