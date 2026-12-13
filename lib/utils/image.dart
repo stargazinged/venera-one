@@ -1,7 +1,10 @@
+import 'dart:async';
+import 'dart:collection';
 import 'dart:ffi';
 import 'dart:isolate';
 import 'dart:typed_data';
 import 'dart:ui' as ui;
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:flutter/services.dart';
 import 'package:flutter_qjs/flutter_qjs.dart';
 import 'package:lodepng_flutter/lodepng_flutter.dart' as lodepng;
@@ -33,7 +36,7 @@ class Image {
         throw Exception('Failed to decode image');
       }
       return Image(
-        info.buffer.asUint32List(),
+        info.buffer.asUint32List(info.offsetInBytes, info.lengthInBytes ~/ 4),
         frame.image.width,
         frame.image.height,
       );
@@ -193,14 +196,62 @@ class Image {
     _data[y * width + x] = color.value;
   }
 
+  static final void Function(Pointer<Void>) _freeLodepngPtr = lodepng
+      .ByteBuffer.finalizer
+      .cast<NativeFunction<Void Function(Pointer<Void>)>>()
+      .asFunction();
+
+  TransferableTypedData toTransferableRgba() {
+    return TransferableTypedData.fromList([_data]);
+  }
+
+  static Image fromTransferableRgba(
+    TransferableTypedData data,
+    int width,
+    int height,
+  ) {
+    final buffer = data.materialize();
+    final expectedBytes = width * height * Uint32List.bytesPerElement;
+    if (buffer.lengthInBytes != expectedBytes) {
+      throw ArgumentError(
+        'Invalid transferable image byte length: expected $expectedBytes, got ${buffer.lengthInBytes}.',
+      );
+    }
+    return Image(
+      buffer.asUint32List(0, width * height),
+      width,
+      height,
+    );
+  }
+
   Uint8List encodePng() {
     var data = lodepng.encodePngToPointer(lodepng.Image(
-      _data.buffer.asUint8List(),
+      _data.buffer.asUint8List(_data.offsetInBytes, _data.lengthInBytes),
       width,
       height,
     ));
     return Pointer<Uint8>.fromAddress(data.address).asTypedList(data.length,
         finalizer: lodepng.ByteBuffer.finalizer);
+  }
+
+  TransferableTypedData encodePngTransferable() {
+    final encoded = lodepng.encodePngToPointer(lodepng.Image(
+      _data.buffer.asUint8List(_data.offsetInBytes, _data.lengthInBytes),
+      width,
+      height,
+    ));
+    if (encoded.address == 0 || encoded.length == 0) {
+      if (encoded.address != 0) {
+        _freeLodepngPtr(Pointer<Void>.fromAddress(encoded.address));
+      }
+      return TransferableTypedData.fromList(const []);
+    }
+    final ptr = Pointer<Uint8>.fromAddress(encoded.address);
+    try {
+      return TransferableTypedData.fromList([ptr.asTypedList(encoded.length)]);
+    } finally {
+      _freeLodepngPtr(ptr.cast<Void>());
+    }
   }
 }
 
@@ -222,11 +273,11 @@ class Color {
 }
 
 class JsEngine {
-  static final JsEngine _instance = JsEngine._();
+  static JsEngine? _instance;
 
-  factory JsEngine() => _instance;
+  factory JsEngine() => _instance ??= JsEngine.create();
 
-  JsEngine._() {
+  JsEngine.create() {
     _engine = FlutterQjs();
     _engine!.dispatch();
     var setGlobalFunc =
@@ -241,11 +292,23 @@ class JsEngine {
     return _engine!.evaluate(js, name: name);
   }
 
-  void dispose() {
-    _engine?.close();
-    _engine?.port.close();
-    _engine = null;
+  void clearImages() {
     images.clear();
+    _key = 0;
+  }
+
+  void dispose() {
+    if (identical(_instance, this)) {
+      _instance = null;
+    }
+    final engine = _engine;
+    _engine = null;
+    try {
+      engine?.close();
+    } finally {
+      engine?.port.close();
+      clearImages();
+    }
   }
 
   var images = <int, Image>{};
@@ -326,15 +389,15 @@ class JsEngine {
   }
 }
 
-var _tasksCount = 0;
-
 Future<String>? _cachedInitJsFuture;
 
 Future<String> _loadInitJs() {
   final cached = _cachedInitJsFuture;
   if (cached != null) return cached;
   late final Future<String> future;
-  future = rootBundle.loadString('assets/init.js').catchError((Object e, StackTrace s) {
+  future = rootBundle
+      .loadString('assets/init.js')
+      .catchError((Object e, StackTrace s) {
     if (identical(_cachedInitJsFuture, future)) {
       _cachedInitJsFuture = null;
     }
@@ -344,36 +407,647 @@ Future<String> _loadInitJs() {
   return future;
 }
 
-Future<Uint8List> modifyImageWithScript(Uint8List data, String script) async {
-  while (_tasksCount > 3) {
-    await Future.delayed(const Duration(milliseconds: 200));
+@visibleForTesting
+TransferableTypedData packTransferableBytes(TypedData data) {
+  return TransferableTypedData.fromList([data]);
+}
+
+@visibleForTesting
+Uint8List unpackTransferableBytes(TransferableTypedData data) {
+  return data.materialize().asUint8List();
+}
+
+@visibleForTesting
+String wrapModifyImageScript(String script) {
+  return '''
+(() => {
+$script
+;
+return ((__fn) => {
+  if (typeof __fn !== 'function') {
+    throw new TypeError('modifyImage is not a function');
   }
-  _tasksCount++;
+  return (key) => {
+    const __img = new Image(key);
+    const __res = __fn(__img);
+    return __res.key;
+  };
+})(modifyImage);
+})()
+''';
+}
+
+@visibleForTesting
+class LruCache<K, V> {
+  final int maxEntries;
+  final void Function(V value)? onEvict;
+  final LinkedHashMap<K, V> _entries = LinkedHashMap<K, V>();
+
+  LruCache({required this.maxEntries, this.onEvict}) : assert(maxEntries > 0);
+
+  int get length => _entries.length;
+
+  V? get(K key) {
+    final value = _entries.remove(key);
+    if (value != null) {
+      _entries[key] = value;
+    }
+    return value;
+  }
+
+  void put(K key, V value) {
+    final existing = _entries.remove(key);
+    if (existing != null && !identical(existing, value)) {
+      onEvict?.call(existing);
+    }
+    _entries[key] = value;
+    while (_entries.length > maxEntries) {
+      final oldestKey = _entries.keys.first;
+      final evicted = _entries.remove(oldestKey);
+      if (evicted != null) {
+        onEvict?.call(evicted);
+      }
+    }
+  }
+
+  void clear() {
+    if (onEvict != null) {
+      for (final value in _entries.values) {
+        onEvict!(value);
+      }
+    }
+    _entries.clear();
+  }
+}
+
+@visibleForTesting
+class ImageWorkerInitMessage {
+  final SendPort mainPort;
+  final String initJs;
+
+  const ImageWorkerInitMessage(this.mainPort, this.initJs);
+}
+
+@visibleForTesting
+class ImageWorkerReadyMessage {
+  final SendPort workerPort;
+
+  const ImageWorkerReadyMessage(this.workerPort);
+}
+
+@visibleForTesting
+class ImageWorkerInitErrorMessage {
+  final String error;
+
+  const ImageWorkerInitErrorMessage(this.error);
+}
+
+@visibleForTesting
+class ImageWorkerTaskMessage {
+  final int taskId;
+  final int width;
+  final int height;
+  final TransferableTypedData rgba;
+  final String script;
+
+  const ImageWorkerTaskMessage(
+    this.taskId,
+    this.width,
+    this.height,
+    this.rgba,
+    this.script,
+  );
+}
+
+@visibleForTesting
+class ImageWorkerTaskResultMessage {
+  final int taskId;
+  final TransferableTypedData? png;
+  final String? error;
+
+  const ImageWorkerTaskResultMessage(
+    this.taskId, {
+    this.png,
+    this.error,
+  });
+}
+
+@visibleForTesting
+class ImageWorkerShutdownMessage {
+  const ImageWorkerShutdownMessage();
+}
+
+void _imageModifyWorkerEntry(ImageWorkerInitMessage init) {
+  final mainPort = init.mainPort;
+  final workerPort = ReceivePort();
+  JsEngine? jsEngine;
+  final scriptCache = LruCache<String, JSInvokable>(
+    maxEntries: 32,
+    onEvict: (fn) => fn.free(),
+  );
+
   try {
-    var image = await Image.decodeImage(data);
-    var initJs = await _loadInitJs();
-    return await Isolate.run(() {
-      var jsEngine = JsEngine();
+    jsEngine = JsEngine.create();
+    jsEngine.runCode(init.initJs, '<init>');
+  } catch (e, s) {
+    scriptCache.clear();
+    jsEngine?.dispose();
+    workerPort.close();
+    mainPort.send(ImageWorkerInitErrorMessage('$e\n$s'));
+    return;
+  }
+
+  mainPort.send(ImageWorkerReadyMessage(workerPort.sendPort));
+
+  workerPort.listen((message) {
+    if (message is ImageWorkerShutdownMessage) {
+      scriptCache.clear();
+      jsEngine?.dispose();
+      workerPort.close();
+      return;
+    }
+    if (message is ImageWorkerTaskMessage) {
+      final engine = jsEngine!;
       try {
-        jsEngine.runCode(initJs, '<init>');
-        jsEngine.runCode(script);
-        var key = jsEngine.setImage(image);
-        var res = jsEngine.runCode('''
-          let func = () => {
-            let image = new Image($key);
-            let result = modifyImage(image);
-            return result.key;
+        var fn = scriptCache.get(message.script);
+        if (fn == null) {
+          final compiled = engine.runCode(
+            wrapModifyImageScript(message.script),
+            '<modifyImage>',
+          );
+          if (compiled is! JSInvokable) {
+            JSRef.freeRecursive(compiled);
+            throw StateError('modifyImage script did not compile to a function');
           }
-          func();
-        ''');
-        var newImage = jsEngine.images[res];
-        var data = newImage!.encodePng();
-        return Uint8List.fromList(data);
+          scriptCache.put(message.script, compiled);
+          fn = compiled;
+        }
+        final image = Image.fromTransferableRgba(
+          message.rgba,
+          message.width,
+          message.height,
+        );
+        final key = engine.setImage(image);
+        final res = fn([key]);
+        if (res is! int) {
+          JSRef.freeRecursive(res);
+          throw StateError(
+              'modifyImage must return an Image with an integer key');
+        }
+        final newImage = engine.images[res];
+        if (newImage == null) {
+          throw StateError('modifyImage returned unknown image key: $res');
+        }
+        final encoded = newImage.encodePngTransferable();
+        mainPort.send(
+          ImageWorkerTaskResultMessage(message.taskId, png: encoded),
+        );
+      } catch (e, s) {
+        mainPort.send(
+          ImageWorkerTaskResultMessage(message.taskId, error: '$e\n$s'),
+        );
       } finally {
-        jsEngine.dispose();
+        engine.clearImages();
+      }
+    }
+  });
+}
+
+class _InFlightWorkerTask {
+  final int id;
+  final Completer<Uint8List> completer;
+
+  const _InFlightWorkerTask(this.id, this.completer);
+}
+
+class _QueuedImageTask {
+  final String initJs;
+  final String script;
+  final Future<Image> Function() decodeImage;
+  final Completer<Uint8List> completer;
+
+  _QueuedImageTask({
+    required this.initJs,
+    required this.script,
+    required this.decodeImage,
+  }) : completer = Completer<Uint8List>();
+}
+
+typedef ImageWorkerEntryPoint = void Function(ImageWorkerInitMessage init);
+
+class _ImageWorkerSlot {
+  final String _initJs;
+  final ImageWorkerEntryPoint _entryPoint;
+  final Duration _idleTimeout;
+  final void Function(_ImageWorkerSlot slot) _onIdle;
+  final void Function(_ImageWorkerSlot slot) _onDead;
+
+  Isolate? _isolate;
+  ReceivePort? _receivePort;
+  ReceivePort? _errorPort;
+  ReceivePort? _exitPort;
+  SendPort? _workerPort;
+  Completer<void>? _readyCompleter;
+  Timer? _idleTimer;
+  Timer? _shutdownKillTimer;
+  _InFlightWorkerTask? _currentTask;
+  int _nextTaskId = 0;
+  bool _busy = false;
+  bool _disposed = false;
+
+  _ImageWorkerSlot({
+    required String initJs,
+    required ImageWorkerEntryPoint entryPoint,
+    required Duration idleTimeout,
+    required void Function(_ImageWorkerSlot slot) onIdle,
+    required void Function(_ImageWorkerSlot slot) onDead,
+  })  : _initJs = initJs,
+        _entryPoint = entryPoint,
+        _idleTimeout = idleTimeout,
+        _onIdle = onIdle,
+        _onDead = onDead;
+
+  bool get isBusy => _busy;
+
+  bool get isDisposed => _disposed;
+
+  void markBusy() {
+    _idleTimer?.cancel();
+    _idleTimer = null;
+    _busy = true;
+  }
+
+  void markIdle() {
+    _busy = false;
+  }
+
+  void startIdleTimer() {
+    if (_disposed || _busy) return;
+    _idleTimer?.cancel();
+    _idleTimer = Timer(_idleTimeout, () {
+      if (!_busy && !_disposed) {
+        shutdown();
       }
     });
-  } finally {
-    _tasksCount--;
   }
+
+  Future<void> ensureStarted() {
+    if (_disposed) {
+      return Future.error(StateError('Image worker is disposed'));
+    }
+    final existing = _readyCompleter;
+    if (existing != null) {
+      return existing.future;
+    }
+    final completer = Completer<void>();
+    _readyCompleter = completer;
+
+    _receivePort = ReceivePort()..listen(_onMessage);
+    _errorPort = ReceivePort()..listen(_onError);
+    _exitPort = ReceivePort()..listen(_onExit);
+
+    Isolate.spawn<ImageWorkerInitMessage>(
+      _entryPoint,
+      ImageWorkerInitMessage(_receivePort!.sendPort, _initJs),
+      onError: _errorPort!.sendPort,
+      onExit: _exitPort!.sendPort,
+      errorsAreFatal: true,
+    ).then((isolate) {
+      if (_disposed) {
+        isolate.kill(priority: Isolate.immediate);
+      } else {
+        _isolate = isolate;
+      }
+    }, onError: (Object e, StackTrace s) {
+      if (!completer.isCompleted) {
+        completer.completeError(e, s);
+      }
+      shutdown(immediate: true);
+    });
+
+    return completer.future;
+  }
+
+  Future<Uint8List> execute({
+    required int width,
+    required int height,
+    required TransferableTypedData rgba,
+    required String script,
+  }) {
+    if (_disposed || _workerPort == null) {
+      return Future.error(StateError('Image worker is not ready'));
+    }
+    final taskId = _nextTaskId++;
+    final completer = Completer<Uint8List>();
+    _currentTask = _InFlightWorkerTask(taskId, completer);
+    _workerPort!.send(
+      ImageWorkerTaskMessage(taskId, width, height, rgba, script),
+    );
+    return completer.future;
+  }
+
+  void _onMessage(dynamic message) {
+    if (message is ImageWorkerReadyMessage) {
+      if (_disposed) {
+        message.workerPort.send(const ImageWorkerShutdownMessage());
+        return;
+      }
+      _workerPort = message.workerPort;
+      if (_readyCompleter != null && !_readyCompleter!.isCompleted) {
+        _readyCompleter!.complete();
+      }
+      return;
+    }
+    if (message is ImageWorkerInitErrorMessage) {
+      if (_readyCompleter != null && !_readyCompleter!.isCompleted) {
+        _readyCompleter!.completeError(Exception(message.error));
+      }
+      shutdown(immediate: true);
+      return;
+    }
+    if (message is ImageWorkerTaskResultMessage) {
+      final task = _currentTask;
+      if (task == null || task.id != message.taskId) {
+        return;
+      }
+      _currentTask = null;
+      if (message.error != null) {
+        shutdown();
+        if (!task.completer.isCompleted) {
+          task.completer.completeError(Exception(message.error));
+        }
+        return;
+      }
+      final png = message.png;
+      if (png == null) {
+        shutdown();
+        if (!task.completer.isCompleted) {
+          task.completer.completeError(
+            StateError('Image worker returned empty payload'),
+          );
+        }
+        return;
+      }
+      final bytes = unpackTransferableBytes(png);
+      _busy = false;
+      if (!task.completer.isCompleted) {
+        task.completer.complete(bytes);
+      }
+      _onIdle(this);
+    }
+  }
+
+  void _onError(dynamic message) {
+    final err = Exception('Image worker crashed: $message');
+    if (_readyCompleter != null && !_readyCompleter!.isCompleted) {
+      _readyCompleter!.completeError(err);
+    }
+    final task = _currentTask;
+    _currentTask = null;
+    shutdown(immediate: true);
+    if (task != null && !task.completer.isCompleted) {
+      task.completer.completeError(err);
+    }
+  }
+
+  void _onExit(dynamic _) {
+    _shutdownKillTimer?.cancel();
+    _shutdownKillTimer = null;
+    if (!_disposed) {
+      _disposed = true;
+      _busy = false;
+      _idleTimer?.cancel();
+      _idleTimer = null;
+      final err = StateError('Image worker exited unexpectedly');
+      if (_readyCompleter != null && !_readyCompleter!.isCompleted) {
+        _readyCompleter!.completeError(err);
+      }
+      final task = _currentTask;
+      _currentTask = null;
+      _onDead(this);
+      if (task != null && !task.completer.isCompleted) {
+        task.completer.completeError(err);
+      }
+    }
+    _closePorts();
+  }
+
+  void shutdown({bool immediate = false}) {
+    if (_disposed) return;
+    _disposed = true;
+    _busy = false;
+    _idleTimer?.cancel();
+    _idleTimer = null;
+    if (_readyCompleter != null && !_readyCompleter!.isCompleted) {
+      _readyCompleter!
+          .completeError(StateError('Image worker shut down before ready'));
+    }
+    final task = _currentTask;
+    _currentTask = null;
+    if (task != null && !task.completer.isCompleted) {
+      task.completer.completeError(StateError('Image worker shut down'));
+    }
+    _onDead(this);
+    if (immediate || _workerPort == null) {
+      _forceKillAndClose();
+    } else {
+      _workerPort!.send(const ImageWorkerShutdownMessage());
+      _shutdownKillTimer = Timer(
+        const Duration(seconds: 2),
+        _forceKillAndClose,
+      );
+    }
+  }
+
+  void _forceKillAndClose() {
+    _shutdownKillTimer?.cancel();
+    _shutdownKillTimer = null;
+    _isolate?.kill(priority: Isolate.immediate);
+    _isolate = null;
+    _closePorts();
+  }
+
+  void _closePorts() {
+    _receivePort?.close();
+    _receivePort = null;
+    _errorPort?.close();
+    _errorPort = null;
+    _exitPort?.close();
+    _exitPort = null;
+    _workerPort = null;
+  }
+}
+
+@visibleForTesting
+class ImageModifyWorkerPool {
+  final int maxWorkers;
+  final Duration idleTimeout;
+  final ImageWorkerEntryPoint _workerEntryPoint;
+
+  final List<_ImageWorkerSlot> _workers = [];
+  final Queue<_QueuedImageTask> _queue = Queue<_QueuedImageTask>();
+  bool _disposed = false;
+
+  ImageModifyWorkerPool({
+    this.maxWorkers = 2,
+    this.idleTimeout = const Duration(seconds: 60),
+    ImageWorkerEntryPoint workerEntryPoint = _imageModifyWorkerEntry,
+  })  : assert(maxWorkers > 0),
+        _workerEntryPoint = workerEntryPoint;
+
+  int get activeWorkerCount => _workers.length;
+
+  int get queuedTaskCount => _queue.length;
+
+  Future<Uint8List> runWithDecoder({
+    required String initJs,
+    required String script,
+    required Future<Image> Function() decodeImage,
+  }) {
+    if (_disposed) {
+      return Future.error(StateError('ImageModifyWorkerPool is disposed'));
+    }
+    final task = _QueuedImageTask(
+      initJs: initJs,
+      script: script,
+      decodeImage: decodeImage,
+    );
+    _queue.addLast(task);
+    _drainQueue();
+    return task.completer.future;
+  }
+
+  void _drainQueue() {
+    if (_disposed) {
+      while (_queue.isNotEmpty) {
+        final task = _queue.removeFirst();
+        if (!task.completer.isCompleted) {
+          task.completer.completeError(
+            StateError('ImageModifyWorkerPool is disposed'),
+          );
+        }
+      }
+      return;
+    }
+    while (_queue.isNotEmpty) {
+      _ImageWorkerSlot? slot;
+      for (final candidate in _workers) {
+        if (!candidate.isBusy && !candidate.isDisposed) {
+          slot = candidate;
+          break;
+        }
+      }
+      if (slot == null) {
+        if (_workers.length >= maxWorkers) {
+          return;
+        }
+        final nextTask = _queue.removeFirst();
+        slot = _ImageWorkerSlot(
+          initJs: nextTask.initJs,
+          entryPoint: _workerEntryPoint,
+          idleTimeout: idleTimeout,
+          onIdle: _onSlotIdle,
+          onDead: _onSlotDead,
+        );
+        slot.markBusy();
+        _workers.add(slot);
+        unawaited(_executeOnSlot(slot, nextTask));
+        continue;
+      }
+      final nextTask = _queue.removeFirst();
+      slot.markBusy();
+      unawaited(_executeOnSlot(slot, nextTask));
+    }
+  }
+
+  Future<void> _executeOnSlot(
+    _ImageWorkerSlot slot,
+    _QueuedImageTask task,
+  ) async {
+    try {
+      final startFuture = slot.ensureStarted();
+      final Image image;
+      try {
+        image = await task.decodeImage();
+      } catch (e, s) {
+        unawaited(startFuture.then(
+          (_) {
+            if (!slot.isDisposed) {
+              slot.markIdle();
+              _onSlotIdle(slot);
+            }
+          },
+          onError: (_) {},
+        ));
+        if (!task.completer.isCompleted) {
+          task.completer.completeError(e, s);
+        }
+        return;
+      }
+      await startFuture;
+      if (_disposed || slot.isDisposed) {
+        throw StateError('Image worker disposed before execution');
+      }
+      final result = await slot.execute(
+        width: image.width,
+        height: image.height,
+        rgba: image.toTransferableRgba(),
+        script: task.script,
+      );
+      if (!task.completer.isCompleted) {
+        task.completer.complete(result);
+      }
+    } catch (e, s) {
+      if (!task.completer.isCompleted) {
+        task.completer.completeError(e, s);
+      }
+    }
+  }
+
+  void _onSlotIdle(_ImageWorkerSlot slot) {
+    if (_disposed || slot.isDisposed) {
+      return;
+    }
+    if (_queue.isNotEmpty) {
+      final nextTask = _queue.removeFirst();
+      slot.markBusy();
+      unawaited(_executeOnSlot(slot, nextTask));
+    } else {
+      slot.startIdleTimer();
+    }
+  }
+
+  void _onSlotDead(_ImageWorkerSlot slot) {
+    _workers.remove(slot);
+    _drainQueue();
+  }
+
+  void dispose() {
+    if (_disposed) return;
+    _disposed = true;
+    while (_queue.isNotEmpty) {
+      final task = _queue.removeFirst();
+      if (!task.completer.isCompleted) {
+        task.completer.completeError(
+          StateError('ImageModifyWorkerPool is disposed'),
+        );
+      }
+    }
+    final active = List<_ImageWorkerSlot>.of(_workers);
+    _workers.clear();
+    for (final slot in active) {
+      slot.shutdown(immediate: true);
+    }
+  }
+}
+
+final _defaultImageModifyPool = ImageModifyWorkerPool();
+
+Future<Uint8List> modifyImageWithScript(Uint8List data, String script) async {
+  final initJs = await _loadInitJs();
+  return _defaultImageModifyPool.runWithDecoder(
+    initJs: initJs,
+    script: script,
+    decodeImage: () => Image.decodeImage(data),
+  );
 }

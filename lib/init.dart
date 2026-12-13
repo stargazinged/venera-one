@@ -40,10 +40,11 @@ Future<void> init() async {
   try {
     var futures = [
       Rhttp.init(),
-      App.initComponents(),
+      App.initComponents().whenComplete(() {
+        unawaited(TagsTranslation.readData().wait());
+      }),
       SAFTaskWorker().init().wait(),
       AppTranslation.init().wait(),
-      TagsTranslation.readData().wait(),
       JsEngine().init().wait(),
       ComicSourceManager().init().wait(),
       OpenCC.init(),

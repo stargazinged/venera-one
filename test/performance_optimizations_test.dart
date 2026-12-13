@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io' as dart_io;
+import 'dart:isolate';
 import 'dart:typed_data';
 
 import 'package:flutter/services.dart';
@@ -17,6 +18,58 @@ import 'package:venera/network/cookie_jar.dart';
 import 'package:venera/network/images.dart';
 import 'package:venera/utils/image.dart' as img_util;
 import 'package:venera/utils/sqlite.dart';
+import 'package:venera/utils/tags_translation.dart';
+
+void _testImageWorkerEntry(img_util.ImageWorkerInitMessage init) {
+  final mainPort = init.mainPort;
+  final workerPort = ReceivePort();
+  final workerTag = Isolate.current.hashCode & 0xFF;
+  var invocations = 0;
+
+  mainPort.send(img_util.ImageWorkerReadyMessage(workerPort.sendPort));
+
+  workerPort.listen((message) {
+    if (message is img_util.ImageWorkerShutdownMessage) {
+      workerPort.close();
+      return;
+    }
+    if (message is img_util.ImageWorkerTaskMessage) {
+      invocations++;
+      try {
+        if (message.script == 'THROW') {
+          throw StateError('simulated script failure');
+        }
+        final image = img_util.Image.fromTransferableRgba(
+          message.rgba,
+          message.width,
+          message.height,
+        );
+        final firstPixel = image.getPixel(0, 0).value;
+        final payload = Uint8List.fromList([
+          workerTag,
+          invocations & 0xFF,
+          image.width & 0xFF,
+          image.height & 0xFF,
+          firstPixel & 0xFF,
+          (firstPixel >> 8) & 0xFF,
+        ]);
+        mainPort.send(
+          img_util.ImageWorkerTaskResultMessage(
+            message.taskId,
+            png: img_util.packTransferableBytes(payload),
+          ),
+        );
+      } catch (e) {
+        mainPort.send(
+          img_util.ImageWorkerTaskResultMessage(
+            message.taskId,
+            error: e.toString(),
+          ),
+        );
+      }
+    }
+  });
+}
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -473,6 +526,203 @@ void main() {
       expect(() => src.copyRange(4, 0, 3, 1), throwsArgumentError);
       expect(() => dst1.fillImageAt(4, 0, sub), throwsArgumentError);
       expect(() => dstRange.fillImageRangeAt(0, 0, src, 4, 0, 3, 1), throwsArgumentError);
+    });
+  });
+
+  group('6. Background TagsTranslation offload & parsing parity', () {
+    test('returns graceful untranslated fallback before load and loads via background isolate', () async {
+      TagsTranslation.resetForTesting();
+      expect(TagsTranslation.isLoaded, isFalse);
+
+      // Graceful untranslated fallbacks during background load window.
+      expect('language:chinese'.translateTagsToCN, 'language:chinese');
+      expect(TagsTranslation.translateTag('language:chinese'), 'chinese');
+      expect(TagsTranslation.translationTagWithNamespace('manga', 'reclass'), 'manga');
+      expect(TagsTranslation.maleTags, isEmpty);
+
+      // Coalesce concurrent readData() calls and populate dictionary.
+      appdata.settings['language'] = 'zh-CN';
+      await Future.wait([
+        TagsTranslation.readData(),
+        TagsTranslation.readData(),
+      ]);
+
+      expect(TagsTranslation.isLoaded, isTrue);
+      expect(TagsTranslation.translateTag('language:chinese'), '汉语');
+      expect(TagsTranslation.translationTagWithNamespace('manga', 'reclass'), '漫画');
+      expect('language:chinese'.translateTagsToCN, '汉语');
+    });
+
+    test('parseTagsJsonInBackground matches parseTagsJsonSync exactly for assets/tags*.json', () async {
+      for (final assetPath in ['assets/tags.json', 'assets/tags_tw.json']) {
+        final raw = await rootBundle.load(assetPath);
+        final bytes = raw.buffer.asUint8List(raw.offsetInBytes, raw.lengthInBytes);
+
+        final syncMap = TagsTranslation.parseTagsJsonSync(bytes);
+        final bgMap = await TagsTranslation.parseTagsJsonInBackground(bytes);
+
+        expect(bgMap.length, syncMap.length);
+        expect(bgMap.keys.toSet(), syncMap.keys.toSet());
+        for (final ns in syncMap.keys) {
+          expect(bgMap[ns], equals(syncMap[ns]), reason: 'Mismatch in $assetPath namespace $ns');
+        }
+      }
+
+      // Non-map or malformed entries are safely ignored.
+      final malformed = Uint8List.fromList(utf8.encode('{"ok":{"a":"b","bad":123},"skip":"not_map"}'));
+      final parsed = await TagsTranslation.parseTagsJsonInBackground(malformed);
+      expect(parsed, {'ok': {'a': 'b'}});
+    });
+  });
+
+  group('7. Image zero-copy transfer helpers, LRU cache & persistent worker pool', () {
+    test('TransferableTypedData helpers preserve Image pixels across isolates losslessly', () async {
+      const w = 4;
+      const h = 3;
+      final pixels = Uint32List.fromList(
+        List<int>.generate(w * h, (i) => 0xFF000000 | (i * 0x010203)),
+      );
+      final original = img_util.Image(pixels, w, h);
+
+      final transferable = original.toTransferableRgba();
+      final roundTrippedBytes = await Isolate.run(() {
+        final restored = img_util.Image.fromTransferableRgba(transferable, w, h);
+        // Copy a 2x2 sub-region inside worker and return raw bytes via transferable.
+        final sub = restored.copyRange(1, 1, 2, 2);
+        return img_util.packTransferableBytes(
+          Uint32List.fromList([
+            sub.getPixel(0, 0).value,
+            sub.getPixel(1, 0).value,
+            sub.getPixel(0, 1).value,
+            sub.getPixel(1, 1).value,
+          ]),
+        );
+      });
+
+      final unpacked = img_util.unpackTransferableBytes(roundTrippedBytes);
+      final unpackedPixels = unpacked.buffer.asUint32List(
+        unpacked.offsetInBytes,
+        unpacked.lengthInBytes ~/ 4,
+      );
+      expect(unpackedPixels, [
+        original.getPixel(1, 1).value,
+        original.getPixel(2, 1).value,
+        original.getPixel(1, 2).value,
+        original.getPixel(2, 2).value,
+      ]);
+
+      // Byte-length mismatch throws ArgumentError.
+      expect(
+        () => img_util.Image.fromTransferableRgba(
+          img_util.packTransferableBytes(Uint8List(8)),
+          w,
+          h,
+        ),
+        throwsArgumentError,
+      );
+    });
+
+    test('LruCache evicts least-recently-used entries and wrapModifyImageScript isolates scope', () {
+      final evicted = <String>[];
+      final cache = img_util.LruCache<String, String>(
+        maxEntries: 2,
+        onEvict: evicted.add,
+      );
+
+      cache.put('s1', 'fn1');
+      cache.put('s2', 'fn2');
+      // Touch s1 so s2 becomes LRU.
+      expect(cache.get('s1'), 'fn1');
+      cache.put('s3', 'fn3');
+      expect(evicted, ['fn2']);
+      expect(cache.length, 2);
+
+      cache.clear();
+      expect(evicted, ['fn2', 'fn1', 'fn3']);
+      expect(cache.length, 0);
+
+      final wrapped = img_util.wrapModifyImageScript(
+        'const n = 10; function modifyImage(img) { return img; } // trailing comment',
+      );
+      expect(wrapped, contains('(() => {'));
+      expect(wrapped, contains('// trailing comment\n;'));
+      expect(wrapped, contains("typeof __fn !== 'function'"));
+    });
+
+    test('ImageModifyWorkerPool reuses workers, recovers from errors, and shuts down on idle', () async {
+      final pool = img_util.ImageModifyWorkerPool(
+        maxWorkers: 2,
+        idleTimeout: const Duration(milliseconds: 120),
+        workerEntryPoint: _testImageWorkerEntry,
+      );
+      addTearDown(pool.dispose);
+
+      img_util.Image makeTinyImage(int seed) {
+        return img_util.Image(Uint32List.fromList([seed, seed + 1, seed + 2, seed + 3]), 2, 2);
+      }
+
+      // 1. Run 6 concurrent tasks across at most 2 persistent workers.
+      final results = await Future.wait([
+        for (var i = 0; i < 6; i++)
+          pool.runWithDecoder(
+            initJs: '// init',
+            script: 'script_${i % 2}',
+            decodeImage: () async => makeTinyImage(0x0500 + i),
+          ),
+      ]);
+
+      expect(results.length, 6);
+      expect(pool.activeWorkerCount, inInclusiveRange(1, 2));
+      final maxInvocationSeen = results.map((r) => r[1]).reduce((a, b) => a > b ? a : b);
+      // 6 tasks across <= 2 workers proves at least one worker handled >= 3 tasks.
+      expect(maxInvocationSeen, greaterThanOrEqualTo(3));
+      for (var i = 0; i < 6; i++) {
+        expect(results[i][2], 2);
+        expect(results[i][3], 2);
+        expect(results[i][4], i);
+        expect(results[i][5], 5);
+      }
+
+      // 2. Worker script error fails caller cleanly and recycles worker without breaking future tasks.
+      await expectLater(
+        pool.runWithDecoder(
+          initJs: '// init',
+          script: 'THROW',
+          decodeImage: () async => makeTinyImage(0x0101),
+        ),
+        throwsException,
+      );
+
+      final afterError = await pool.runWithDecoder(
+        initJs: '// init',
+        script: 'ok',
+        decodeImage: () async => makeTinyImage(0x0709),
+      );
+      expect(afterError[4], 9);
+      expect(afterError[5], 7);
+
+      // 3. Decode error releases worker slot cleanly.
+      await expectLater(
+        pool.runWithDecoder(
+          initJs: '// init',
+          script: 'ok',
+          decodeImage: () async => throw StateError('bad image'),
+        ),
+        throwsStateError,
+      );
+
+      // 4. Idle timeout automatically shuts down all idle workers, then next task respawns cleanly.
+      await Future<void>.delayed(const Duration(milliseconds: 260));
+      expect(pool.activeWorkerCount, 0);
+
+      final afterIdle = await pool.runWithDecoder(
+        initJs: '// init',
+        script: 'respawn',
+        decodeImage: () async => makeTinyImage(0x0304),
+      );
+      expect(afterIdle[4], 4);
+      expect(afterIdle[5], 3);
+      expect(pool.activeWorkerCount, 1);
     });
   });
 }

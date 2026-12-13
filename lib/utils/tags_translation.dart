@@ -7,25 +7,99 @@ https://github.com/EhTagTranslation/Database/tree/master/database
 
 
 import 'dart:convert';
+import 'dart:isolate';
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:flutter/services.dart';
 import 'package:venera/foundation/app.dart';
 import 'package:venera/utils/ext.dart';
 
-extension TagsTranslation on String{
-  static final Map<String, Map<String, String>> _data = {};
+Map<String, Map<String, String>> _parseTagsJsonBytes(Uint8List bytes) {
+  final decoded = utf8.decoder.fuse(const JsonDecoder()).convert(bytes);
+  if (decoded is! Map) {
+    return const {};
+  }
+  final parsed = <String, Map<String, String>>{};
+  decoded.forEach((key, value) {
+    if (key is! String || value is! Map) {
+      return;
+    }
+    final namespaceMap = <String, String>{};
+    value.forEach((k, v) {
+      if (k is String && v is String) {
+        namespaceMap[k] = v;
+      }
+    });
+    parsed[key] = namespaceMap;
+  });
+  return parsed;
+}
 
-  static Future<void> readData() async{
-    var fileName = App.locale.countryCode == 'TW'
+extension TagsTranslation on String{
+  static Map<String, Map<String, String>> _data = const {};
+  static Future<void>? _loadingFuture;
+  static String? _loadedFileName;
+
+  static bool get isLoaded => _data.isNotEmpty;
+
+  @visibleForTesting
+  static Map<String, Map<String, String>> parseTagsJsonSync(Uint8List bytes) {
+    return _parseTagsJsonBytes(bytes);
+  }
+
+  @visibleForTesting
+  static Future<Map<String, Map<String, String>>> parseTagsJsonInBackground(
+    Uint8List bytes,
+  ) {
+    final transferable = TransferableTypedData.fromList([bytes]);
+    return Isolate.run(() {
+      final materialized = transferable.materialize().asUint8List();
+      return _parseTagsJsonBytes(materialized);
+    });
+  }
+
+  @visibleForTesting
+  static void resetForTesting() {
+    _data = const {};
+    _loadingFuture = null;
+    _loadedFileName = null;
+  }
+
+  static Future<void> readData() {
+    final fileName = App.locale.countryCode == 'TW'
         ? "assets/tags_tw.json"
         : "assets/tags.json";
-    var data = await rootBundle.load(fileName);
-    List<int> bytes = data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes);
-    const JsonDecoder().convert(const Utf8Decoder().convert(bytes)).forEach((key, value){
-      _data[key] = {};
-      value.forEach((key1, value1){
-        _data[key]?[key1] = value1;
-      });
+    if (_loadedFileName == fileName && _data.isNotEmpty) {
+      return Future.value();
+    }
+    final inFlight = _loadingFuture;
+    if (inFlight != null && _loadedFileName == fileName) {
+      return inFlight;
+    }
+    _loadedFileName = fileName;
+    late final Future<void> future;
+    future = _loadAndDecode(fileName).whenComplete(() {
+      if (identical(_loadingFuture, future)) {
+        _loadingFuture = null;
+      }
+    }).catchError((Object e, StackTrace s) {
+      if (_loadedFileName == fileName) {
+        _loadedFileName = null;
+      }
+      Error.throwWithStackTrace(e, s);
     });
+    _loadingFuture = future;
+    return future;
+  }
+
+  static Future<void> _loadAndDecode(String fileName) async {
+    final data = await rootBundle.load(fileName);
+    final bytes =
+        data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes);
+    final parsed = await parseTagsJsonInBackground(bytes);
+    if (_loadedFileName != fileName) {
+      return;
+    }
+    _data = parsed;
   }
 
   static bool _haveNamespace(String key) {
