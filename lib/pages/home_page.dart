@@ -18,6 +18,7 @@ import 'package:venera/pages/image_favorites_page/image_favorites_page.dart';
 import 'package:venera/pages/search_page.dart';
 import 'package:venera/utils/data_sync.dart';
 import 'package:venera/utils/import_comic.dart';
+import 'package:venera/utils/library_filter.dart';
 import 'package:venera/utils/tags_translation.dart';
 import 'package:venera/utils/translations.dart';
 
@@ -255,6 +256,9 @@ class _HistoryState extends State<_History> {
 
   @override
   Widget build(BuildContext context) {
+    final latest = history.isNotEmpty ? history.first : null;
+    final progressLabel =
+        latest != null ? formatReadingProgressLabel(latest) : '';
     return SliverToBoxAdapter(
       child: Container(
         margin: const EdgeInsets.symmetric(horizontal: 8, vertical: 8),
@@ -295,6 +299,70 @@ class _HistoryState extends State<_History> {
                   ],
                 ),
               ).paddingHorizontal(16),
+              if (latest != null)
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
+                  child: Material(
+                    color: context.colorScheme.secondaryContainer
+                        .toOpacity(0.55),
+                    borderRadius: BorderRadius.circular(10),
+                    child: InkWell(
+                      borderRadius: BorderRadius.circular(10),
+                      onTap: () => resumeHistoryComic(context, latest),
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 12,
+                          vertical: 8,
+                        ),
+                        child: Row(
+                          children: [
+                            Icon(
+                              Icons.play_arrow_rounded,
+                              size: 20,
+                              color: context.colorScheme.primary,
+                            ),
+                            const SizedBox(width: 6),
+                            Text(
+                              'Resume Reading'.tl,
+                              style: ts.s12.bold.withColor(
+                                context.colorScheme.primary,
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: Text(
+                                latest.title.replaceAll('\n', ' '),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: ts.s12,
+                              ),
+                            ),
+                            if (progressLabel.isNotEmpty) ...[
+                              const SizedBox(width: 8),
+                              Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 6,
+                                  vertical: 2,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: context.colorScheme.surface
+                                      .toOpacity(0.85),
+                                  borderRadius: BorderRadius.circular(6),
+                                ),
+                                child: Text(
+                                  progressLabel,
+                                  style: ts.s12.withColor(
+                                    context.colorScheme.onSurfaceVariant,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
               if (history.isNotEmpty)
                 SizedBox(
                   height: 136,

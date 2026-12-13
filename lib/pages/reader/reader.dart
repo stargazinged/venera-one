@@ -38,6 +38,7 @@ import 'package:venera/utils/data_sync.dart';
 import 'package:venera/utils/ext.dart';
 import 'package:venera/utils/file_type.dart';
 import 'package:venera/utils/io.dart';
+import 'package:venera/utils/library_filter.dart';
 import 'package:venera/utils/tags_translation.dart';
 import 'package:venera/utils/translations.dart';
 import 'package:venera/utils/volume.dart';
@@ -320,6 +321,8 @@ class _ReaderState extends State<Reader>
 
   _ReaderScaffoldState? _scaffoldState;
 
+  bool _isModalDialogOpen = false;
+
   int _currentPrimaryImageIndex({bool? singleFirstOverride, int? perPageOverride}) {
     final singleFirst = singleFirstOverride ?? showSingleImageOnFirstPage();
     final perPage = perPageOverride ?? imagesPerPage;
@@ -449,7 +452,38 @@ class _ReaderState extends State<Reader>
     showToast(message: "阅读模式：$label", context: context, seconds: 1);
   }
 
+  void showJumpToPageDialog() {
+    if (_isModalDialogOpen ||
+        !mounted ||
+        images == null ||
+        images!.isEmpty ||
+        maxPage <= 0) {
+      return;
+    }
+    final total = maxPage;
+    final current = page.clamp(1, total);
+    _isModalDialogOpen = true;
+    showDialog<int>(
+      context: App.rootContext,
+      builder: (ctx) => JumpToPageDialog(
+        currentPage: current,
+        maxPage: total,
+      ),
+    ).then((targetPage) {
+      if (!mounted || targetPage == null) return;
+      toPage(targetPage);
+      _scaffoldState?.update();
+    }).whenComplete(() {
+      _isModalDialogOpen = false;
+      if (mounted) {
+        focusNode.requestFocus();
+      }
+    });
+  }
+
   void showShortcutsHelpDialog() {
+    if (_isModalDialogOpen || !mounted) return;
+    _isModalDialogOpen = true;
     showDialog(
       context: App.rootContext,
       builder: (ctx) {
@@ -458,6 +492,7 @@ class _ReaderState extends State<Reader>
           ("Space / Shift+Space", "下一页 / 上一页（章末自动进下一章）"),
           ("PageDown / PageUp", "下一页 / 上一页"),
           ("Home / End", "跳至本章第一页 / 最后一页"),
+          ("G", "跳转至指定页码"),
           ("[ / ] 或 Shift+←/→", "上一章 / 下一章"),
           ("V 或 2", "一键切换 单页 (1P) / 双页跨页 (2P) 模式"),
           ("S 或 O", "跨页对齐纠偏（切换首页单张，解决双页跨页错位）"),
@@ -533,10 +568,22 @@ class _ReaderState extends State<Reader>
           ],
         );
       },
-    );
+    ).whenComplete(() {
+      _isModalDialogOpen = false;
+      if (mounted) {
+        focusNode.requestFocus();
+      }
+    });
   }
 
   void onKeyEvent(KeyEvent event) {
+    if (_isModalDialogOpen) {
+      return;
+    }
+    final route = ModalRoute.of(context);
+    if (route != null && !route.isCurrent) {
+      return;
+    }
     final primaryFocus = FocusManager.instance.primaryFocus;
     if (primaryFocus != null &&
         primaryFocus != focusNode &&
@@ -582,6 +629,13 @@ class _ReaderState extends State<Reader>
       }
       if (key == LogicalKeyboardKey.keyT || key == LogicalKeyboardKey.enter) {
         _scaffoldState?.openOrClose();
+        return;
+      }
+      if (key == LogicalKeyboardKey.keyG &&
+          !HardwareKeyboard.instance.isControlPressed &&
+          !HardwareKeyboard.instance.isMetaPressed &&
+          !HardwareKeyboard.instance.isAltPressed) {
+        showJumpToPageDialog();
         return;
       }
       if (key == LogicalKeyboardKey.keyC) {

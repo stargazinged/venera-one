@@ -115,9 +115,7 @@ void addFavorite(List<Comic> comics) {
                         name: comic.title,
                         coverPath: comic.cover,
                         author: comic.subtitle ?? '',
-                        type: ComicType((comic.sourceKey == 'local'
-                            ? 0
-                            : comic.sourceKey.hashCode)),
+                        type: ComicType.fromKey(comic.sourceKey),
                         tags: comic.tags ?? [],
                       ),
                     );
@@ -361,14 +359,15 @@ Future<void> importNetworkFolder(
           var count = 0;
           receivedComics += res.data.length;
           for (var c in res.data) {
+            final comicType = ComicType.fromKey(source);
             if (!LocalFavoritesManager()
-                .comicExists(resultName, c.id, ComicType(source.hashCode))) {
+                .comicExists(resultName, c.id, comicType)) {
               count++;
               comics.add(FavoriteItem(
                 id: c.id,
                 name: c.title,
                 coverPath: c.cover,
-                type: ComicType(source.hashCode),
+                type: comicType,
                 author: c.subtitle ?? '',
                 tags: c.tags ?? [],
               ));
@@ -387,14 +386,15 @@ Future<void> importNetworkFolder(
           var count = 0;
           receivedComics += res.data.length;
           for (var c in res.data) {
+            final comicType = ComicType.fromKey(source);
             if (!LocalFavoritesManager()
-                .comicExists(resultName, c.id, ComicType(source.hashCode))) {
+                .comicExists(resultName, c.id, comicType)) {
               count++;
               comics.add(FavoriteItem(
                 id: c.id,
                 name: c.title,
                 coverPath: c.cover,
-                type: ComicType(source.hashCode),
+                type: comicType,
                 author: c.subtitle ?? '',
                 tags: c.tags ?? [],
               ));

@@ -30,10 +30,15 @@ class ComicType {
   static const local = ComicType(0);
 
   factory ComicType.fromKey(String key) {
-    if(key == "local") {
+    if (key == "local") {
       return local;
-    } else {
-      return ComicType(key.hashCode);
     }
+    if (key.startsWith("Unknown:")) {
+      final parsed = int.tryParse(key.substring(8));
+      if (parsed != null) {
+        return ComicType(parsed);
+      }
+    }
+    return ComicType(key.hashCode);
   }
 }

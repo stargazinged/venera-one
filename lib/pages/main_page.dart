@@ -1,8 +1,10 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:venera/foundation/appdata.dart';
 import 'package:venera/pages/categories_page.dart';
 import 'package:venera/pages/search_page.dart';
 import 'package:venera/pages/settings/settings_page.dart';
+import 'package:venera/utils/library_filter.dart';
 import 'package:venera/utils/translations.dart';
 
 import '../components/components.dart';
@@ -23,16 +25,71 @@ class _MainPageState extends State<MainPage> {
 
   GlobalKey<NavigatorState>? _navigatorKey;
 
+  final GlobalKey<NaviPaneState> _naviPaneKey = GlobalKey<NaviPaneState>();
+
   void to(Widget Function() widget, {bool preventDuplicate = false}) async {
     if (preventDuplicate) {
       var page = widget();
-      if ("/${page.runtimeType}" == _observer.routes.last.toString()) return;
+      if (_observer.routes.isNotEmpty &&
+          "/${page.runtimeType}" == _observer.routes.last.toString()) {
+        return;
+      }
     }
-    _navigatorKey!.currentContext!.to(widget);
+    _navigatorKey?.currentContext?.to(widget);
   }
 
   void back() {
-    _navigatorKey!.currentContext!.pop();
+    _navigatorKey?.currentContext?.pop();
+  }
+
+  bool _handleDesktopKeyEvent(KeyEvent event) {
+    if (!mounted || !App.isDesktop || event is! KeyDownEvent) {
+      return false;
+    }
+    final primaryFocus = FocusManager.instance.primaryFocus;
+    if (primaryFocus?.context?.widget is EditableText) {
+      return false;
+    }
+    final route = ModalRoute.of(context);
+    if (route != null && !route.isCurrent) {
+      return false;
+    }
+    if (App.rootContext.mounted &&
+        (Navigator.maybeOf(App.rootContext)?.canPop() ?? false)) {
+      return false;
+    }
+    final keyboard = HardwareKeyboard.instance;
+    final action = resolveDesktopMainShortcut(
+      key: event.logicalKey,
+      isMacOS: App.isMacOS,
+      isMetaPressed: keyboard.isMetaPressed,
+      isControlPressed: keyboard.isControlPressed,
+      isAltPressed: keyboard.isAltPressed,
+      isShiftPressed: keyboard.isShiftPressed,
+    );
+    if (action == null) {
+      return false;
+    }
+    switch (action) {
+      case DesktopMainShortcutAction.openSearch:
+        to(() => const SearchPage(), preventDuplicate: true);
+        return true;
+      case DesktopMainShortcutAction.openSettings:
+        to(() => const SettingsPage(), preventDuplicate: true);
+        return true;
+      case DesktopMainShortcutAction.tab0:
+        _naviPaneKey.currentState?.updatePage(0);
+        return true;
+      case DesktopMainShortcutAction.tab1:
+        _naviPaneKey.currentState?.updatePage(1);
+        return true;
+      case DesktopMainShortcutAction.tab2:
+        _naviPaneKey.currentState?.updatePage(2);
+        return true;
+      case DesktopMainShortcutAction.tab3:
+        _naviPaneKey.currentState?.updatePage(3);
+        return true;
+    }
   }
 
   @override
@@ -41,7 +98,18 @@ class _MainPageState extends State<MainPage> {
     _navigatorKey = GlobalKey();
     App.mainNavigatorKey = _navigatorKey;
     index = int.tryParse(appdata.settings['initialPage'].toString()) ?? 0;
+    if (App.isDesktop) {
+      HardwareKeyboard.instance.addHandler(_handleDesktopKeyEvent);
+    }
     super.initState();
+  }
+
+  @override
+  void dispose() {
+    if (App.isDesktop) {
+      HardwareKeyboard.instance.removeHandler(_handleDesktopKeyEvent);
+    }
+    super.dispose();
   }
 
   final _pages = [
@@ -62,6 +130,7 @@ class _MainPageState extends State<MainPage> {
   @override
   Widget build(BuildContext context) {
     return NaviPane(
+      key: _naviPaneKey,
       initialPage: index,
       observer: _observer,
       navigatorKey: _navigatorKey!,

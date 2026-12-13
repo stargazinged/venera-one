@@ -44,43 +44,79 @@ class _LocalFavoritesPageState extends State<_LocalFavoritesPage> {
 
   bool isLoading = false;
 
-  late String readFilterSelect;
+  int _loadSeq = 0;
+
+  late ReadingStatusFilter readFilterSelect;
+
+  late FavoritesSortType sortType;
+
+  String? sourceFilter;
 
   var searchResults = <FavoriteItem>[];
 
+  bool get hasActiveFilterOrSort =>
+      readFilterSelect != ReadingStatusFilter.all ||
+      sortType != FavoritesSortType.defaultOrder ||
+      (sourceFilter != null && sourceFilter!.isNotEmpty);
+
+  List<FavoriteItem> _getVisibleComics() {
+    final base = filterAndSortComics(comics);
+    if (!searchMode) {
+      return base;
+    }
+    if (keyword.trim().isEmpty) {
+      return base;
+    }
+    return [
+      for (final comic in base)
+        if (matchKeyword(keyword, comic) ||
+            matchKeywordT(keyword, comic) ||
+            matchKeywordS(keyword, comic))
+          comic,
+    ];
+  }
+
   void updateSearchResult() {
     setState(() {
-      if (keyword.trim().isEmpty) {
-        searchResults = comics;
-      } else {
-        searchResults = [];
-        for (var comic in comics) {
-          if (matchKeyword(keyword, comic) ||
-              matchKeywordT(keyword, comic) ||
-              matchKeywordS(keyword, comic)) {
-            searchResults.add(comic);
-          }
-        }
-      }
+      searchResults = _getVisibleComics();
     });
+  }
+
+  void _syncStateAfterComicsReload() {
+    if (sourceFilter != null &&
+        !comics.any((c) => c.sourceKey == sourceFilter)) {
+      sourceFilter = null;
+    }
+    if (multiSelectMode) {
+      selectedComics.removeWhere((comic, _) => !comics.contains(comic));
+      if (selectedComics.isEmpty) {
+        multiSelectMode = false;
+      }
+    }
+    if (searchMode) {
+      searchResults = _getVisibleComics();
+    }
   }
 
   void updateComics() {
     if (isLoading) return;
+    final seq = ++_loadSeq;
     if (isAllFolder) {
       var totalComics = manager.totalComics;
       if (totalComics < _asyncDataFetchLimit) {
         comics = manager.getAllComics();
+        _syncStateAfterComicsReload();
       } else {
         isLoading = true;
         manager
             .getAllComicsAsync()
             .minTime(const Duration(milliseconds: 200))
             .then((value) {
-          if (mounted) {
+          if (mounted && seq == _loadSeq) {
             setState(() {
               isLoading = false;
               comics = value;
+              _syncStateAfterComicsReload();
             });
           }
         });
@@ -89,16 +125,18 @@ class _LocalFavoritesPageState extends State<_LocalFavoritesPage> {
       var folderComics = manager.folderComics(widget.folder);
       if (folderComics < _asyncDataFetchLimit) {
         comics = manager.getFolderComics(widget.folder);
+        _syncStateAfterComicsReload();
       } else {
         isLoading = true;
         manager
             .getFolderComicsAsync(widget.folder)
             .minTime(const Duration(milliseconds: 200))
             .then((value) {
-          if (mounted) {
+          if (mounted && seq == _loadSeq) {
             setState(() {
               isLoading = false;
               comics = value;
+              _syncStateAfterComicsReload();
             });
           }
         });
@@ -107,22 +145,23 @@ class _LocalFavoritesPageState extends State<_LocalFavoritesPage> {
     setState(() {});
   }
 
-  List<FavoriteItem> filterComics(List<FavoriteItem> curComics) {
-    if (readFilterSelect != "UnCompleted" && readFilterSelect != "Completed") {
-      return curComics;
-    }
+  List<FavoriteItem> filterAndSortComics(List<FavoriteItem> curComics) {
     final historyManager = HistoryManager();
-    return curComics.where((comic) {
-      var progress = historyManager.findProgress(
-        comic.id,
-        ComicType(comic.sourceKey.hashCode),
-      );
-      if (readFilterSelect == "UnCompleted") {
-        return progress == null || progress.$1 != progress.$2;
-      } else {
-        return progress != null && progress.$1 == progress.$2;
-      }
-    }).toList();
+    final needsProgress = readFilterSelect != ReadingStatusFilter.all;
+    final needsLastRead = sortType == FavoritesSortType.recentlyRead;
+    return applyFavoritesFilterAndSort(
+      items: curComics,
+      statusFilter: readFilterSelect,
+      sourceFilter: sourceFilter,
+      sortType: sortType,
+      progressMap: needsProgress ? historyManager.progressSnapshot : const {},
+      lastReadMsMap: needsLastRead ? historyManager.lastReadMsSnapshot : const {},
+    );
+  }
+
+  String _sourceDisplayName(String key) {
+    if (key == 'local') return 'Local'.tl;
+    return ComicSource.find(key)?.name ?? key;
   }
 
   bool matchKeyword(String keyword, FavoriteItem comic) {
@@ -183,8 +222,12 @@ class _LocalFavoritesPageState extends State<_LocalFavoritesPage> {
   }
   @override
   void initState() {
-    readFilterSelect = appdata.implicitData["local_favorites_read_filter"] ??
-        readFilterList[0];
+    readFilterSelect = ReadingStatusFilter.fromString(
+      appdata.implicitData["local_favorites_read_filter"]?.toString(),
+    );
+    sortType = FavoritesSortType.fromString(
+      appdata.implicitData["local_favorites_sort_type"]?.toString(),
+    );
     favPage = context.findAncestorStateOfType<_FavoritesPageState>()!;
     if (!isAllFolder) {
       var (a, b) = LocalFavoritesManager().findLinked(widget.folder);
@@ -201,38 +244,69 @@ class _LocalFavoritesPageState extends State<_LocalFavoritesPage> {
   }
 
   @override
+  void didUpdateWidget(covariant _LocalFavoritesPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.folder != widget.folder) {
+      _loadSeq++;
+      isLoading = false;
+      sourceFilter = null;
+      searchMode = false;
+      keyword = "";
+      searchHasUpper = false;
+      searchResults = [];
+      multiSelectMode = false;
+      selectedComics.clear();
+      lastSelectedIndex = null;
+      if (!isAllFolder) {
+        var (a, b) = LocalFavoritesManager().findLinked(widget.folder);
+        networkSource = a;
+        networkFolder = b;
+      } else {
+        networkSource = null;
+        networkFolder = null;
+      }
+      comics = [];
+      updateComics();
+    }
+  }
+
+  @override
   void dispose() {
-    super.dispose();
     LocalFavoritesManager().removeListener(updateComics);
+    scrollController.dispose();
+    super.dispose();
+  }
+
+  void _resetFiltersAndSort() {
+    setState(() {
+      readFilterSelect = ReadingStatusFilter.all;
+      sortType = FavoritesSortType.defaultOrder;
+      sourceFilter = null;
+    });
+    appdata.implicitData["local_favorites_read_filter"] =
+        readFilterSelect.value;
+    appdata.implicitData["local_favorites_sort_type"] = sortType.value;
+    appdata.writeImplicitData();
+    if (searchMode) {
+      updateSearchResult();
+    }
   }
 
   void selectAll() {
+    final visible = _getVisibleComics();
     setState(() {
-      if (searchMode) {
-        selectedComics = searchResults.asMap().map((k, v) => MapEntry(v, true));
-      } else {
-        selectedComics = comics.asMap().map((k, v) => MapEntry(v, true));
-      }
+      selectedComics = visible.asMap().map((k, v) => MapEntry(v, true));
     });
   }
 
   void invertSelection() {
+    final visible = _getVisibleComics();
     setState(() {
-      if (searchMode) {
-        for (var c in searchResults) {
-          if (selectedComics.containsKey(c)) {
-            selectedComics.remove(c);
-          } else {
-            selectedComics[c] = true;
-          }
-        }
-      } else {
-        for (var c in comics) {
-          if (selectedComics.containsKey(c)) {
-            selectedComics.remove(c);
-          } else {
-            selectedComics[c] = true;
-          }
+      for (var c in visible) {
+        if (selectedComics.containsKey(c)) {
+          selectedComics.remove(c);
+        } else {
+          selectedComics[c] = true;
         }
       }
     });
@@ -354,23 +428,37 @@ class _LocalFavoritesPageState extends State<_LocalFavoritesPage> {
                   ),
                 ),
               Tooltip(
-                message: "Filter".tl,
+                message: "Sort & Filter".tl,
                 child: IconButton(
                   icon: const Icon(Icons.sort_rounded),
-                  color: readFilterSelect != readFilterList[0]
-                      ? context.colorScheme.primaryContainer
+                  color: hasActiveFilterOrSort
+                      ? context.colorScheme.primary
                       : null,
                   onPressed: () {
+                    final availableSources = collectFavoriteSources(comics);
                     showDialog(
                       context: context,
                       builder: (context) {
                         return _LocalFavoritesFilterDialog(
                           initReadFilterSelect: readFilterSelect,
-                          updateConfig: (readFilter) {
+                          initSortType: sortType,
+                          initSourceFilter: sourceFilter,
+                          availableSources: availableSources,
+                          sourceNameResolver: _sourceDisplayName,
+                          updateConfig: (
+                            ReadingStatusFilter readFilter,
+                            FavoritesSortType nextSort,
+                            String? nextSource,
+                          ) {
+                            if (!mounted) return;
                             setState(() {
                               readFilterSelect = readFilter;
+                              sortType = nextSort;
+                              sourceFilter = nextSource;
                             });
-                            updateComics();
+                            if (searchMode) {
+                              updateSearchResult();
+                            }
                           },
                         );
                       },
@@ -630,6 +718,62 @@ class _LocalFavoritesPageState extends State<_LocalFavoritesPage> {
               },
             ).paddingBottom(8).paddingRight(8),
           ),
+        if (hasActiveFilterOrSort && !isLoading)
+          SliverToBoxAdapter(
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+              child: Wrap(
+                spacing: 8,
+                runSpacing: 6,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  if (sortType != FavoritesSortType.defaultOrder)
+                    InputChip(
+                      avatar: const Icon(Icons.sort_rounded, size: 16),
+                      label: Text(sortType.labelKey.tl),
+                      onDeleted: () {
+                        setState(() {
+                          sortType = FavoritesSortType.defaultOrder;
+                        });
+                        appdata.implicitData["local_favorites_sort_type"] =
+                            sortType.value;
+                        appdata.writeImplicitData();
+                        if (searchMode) updateSearchResult();
+                      },
+                    ),
+                  if (readFilterSelect != ReadingStatusFilter.all)
+                    InputChip(
+                      avatar: const Icon(Icons.auto_stories_outlined, size: 16),
+                      label: Text(readFilterSelect.labelKey.tl),
+                      onDeleted: () {
+                        setState(() {
+                          readFilterSelect = ReadingStatusFilter.all;
+                        });
+                        appdata.implicitData["local_favorites_read_filter"] =
+                            readFilterSelect.value;
+                        appdata.writeImplicitData();
+                        if (searchMode) updateSearchResult();
+                      },
+                    ),
+                  if (sourceFilter != null && sourceFilter!.isNotEmpty)
+                    InputChip(
+                      avatar: const Icon(Icons.source_outlined, size: 16),
+                      label: Text(_sourceDisplayName(sourceFilter!)),
+                      onDeleted: () {
+                        setState(() {
+                          sourceFilter = null;
+                        });
+                        if (searchMode) updateSearchResult();
+                      },
+                    ),
+                  TextButton(
+                    onPressed: _resetFiltersAndSort,
+                    child: Text("Reset".tl),
+                  ),
+                ],
+              ),
+            ),
+          ),
         if (isLoading)
           SliverToBoxAdapter(
             child: SizedBox(
@@ -641,7 +785,7 @@ class _LocalFavoritesPageState extends State<_LocalFavoritesPage> {
           )
         else
           SliverGridComics(
-            comics: searchMode ? searchResults : filterComics(comics),
+            comics: searchMode ? searchResults : filterAndSortComics(comics),
             selections: selectedComics,
             menuBuilder: (c) {
               return [
@@ -1156,69 +1300,116 @@ class _SelectUpdatePageNumState extends State<_SelectUpdatePageNum> {
 class _LocalFavoritesFilterDialog extends StatefulWidget {
   const _LocalFavoritesFilterDialog({
     required this.initReadFilterSelect,
+    required this.initSortType,
+    required this.initSourceFilter,
+    required this.availableSources,
+    required this.sourceNameResolver,
     required this.updateConfig,
   });
 
-  final String initReadFilterSelect;
-  final Function updateConfig;
+  final ReadingStatusFilter initReadFilterSelect;
+  final FavoritesSortType initSortType;
+  final String? initSourceFilter;
+  final List<String> availableSources;
+  final String Function(String sourceKey) sourceNameResolver;
+  final void Function(
+    ReadingStatusFilter readFilter,
+    FavoritesSortType sortType,
+    String? sourceFilter,
+  ) updateConfig;
 
   @override
   State<_LocalFavoritesFilterDialog> createState() =>
       _LocalFavoritesFilterDialogState();
 }
 
-const readFilterList = ['All', 'UnCompleted', 'Completed'];
-
 class _LocalFavoritesFilterDialogState
     extends State<_LocalFavoritesFilterDialog> {
-  List<String> optionTypes = ['Filter'];
-  late var readFilter = widget.initReadFilterSelect;
+  late ReadingStatusFilter readFilter = widget.initReadFilterSelect;
+  late FavoritesSortType sortType = widget.initSortType;
+  late String? sourceFilter = widget.initSourceFilter;
+
   @override
   Widget build(BuildContext context) {
-    Widget tabBar = Material(
-      borderRadius: BorderRadius.circular(8),
-      child: AppTabBar(
-        key: PageStorageKey(optionTypes),
-        tabs: optionTypes.map((e) => Tab(text: e.tl, key: Key(e))).toList(),
-      ),
-    ).paddingTop(context.padding.top);
+    final sourceKeys = <String?>[null, ...widget.availableSources];
+    if (sourceFilter != null && !sourceKeys.contains(sourceFilter)) {
+      sourceKeys.add(sourceFilter);
+    }
+    final sourceLabels = sourceKeys
+        .map((k) => k == null ? "All".tl : widget.sourceNameResolver(k))
+        .toList();
+    final currentSourceLabel =
+        sourceFilter == null ? "All".tl : widget.sourceNameResolver(sourceFilter!);
+
     return ContentDialog(
-      content: DefaultTabController(
-        length: 2,
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            tabBar,
-            TabViewBody(children: [
-              Column(
-                children: [
-                  ListTile(
-                    title: Text("Filter reading status".tl),
-                    trailing: Select(
-                      current: readFilter.tl,
-                      values: readFilterList.map((e) => e.tl).toList(),
-                      minWidth: 64,
-                      onTap: (index) {
-                        setState(() {
-                          readFilter = readFilterList[index];
-                        });
-                      },
-                    ),
-                  )
-                ],
-              )
-            ]),
-          ],
-        ),
+      title: "Sort & Filter".tl,
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          ListTile(
+            title: Text("Sort By".tl),
+            trailing: Select(
+              current: sortType.labelKey.tl,
+              values: FavoritesSortType.values.map((e) => e.labelKey.tl).toList(),
+              minWidth: 120,
+              onTap: (index) {
+                setState(() {
+                  sortType = FavoritesSortType.values[index];
+                });
+              },
+            ),
+          ),
+          ListTile(
+            title: Text("Filter reading status".tl),
+            trailing: Select(
+              current: readFilter.labelKey.tl,
+              values:
+                  ReadingStatusFilter.values.map((e) => e.labelKey.tl).toList(),
+              minWidth: 120,
+              onTap: (index) {
+                setState(() {
+                  readFilter = ReadingStatusFilter.values[index];
+                });
+              },
+            ),
+          ),
+          if (widget.availableSources.isNotEmpty)
+            ListTile(
+              title: Text("Comic Source".tl),
+              trailing: Select(
+                current: currentSourceLabel,
+                values: sourceLabels,
+                minWidth: 120,
+                onTap: (index) {
+                  setState(() {
+                    sourceFilter = sourceKeys[index];
+                  });
+                },
+              ),
+            ),
+        ],
       ),
       actions: [
+        TextButton(
+          onPressed: () {
+            setState(() {
+              readFilter = ReadingStatusFilter.all;
+              sortType = FavoritesSortType.defaultOrder;
+              sourceFilter = null;
+            });
+          },
+          child: Text("Reset".tl),
+        ),
+        const SizedBox(width: 8),
         FilledButton(
           onPressed: () {
-            appdata.implicitData["local_favorites_read_filter"] = readFilter;
+            appdata.implicitData["local_favorites_read_filter"] =
+                readFilter.value;
+            appdata.implicitData["local_favorites_sort_type"] = sortType.value;
             appdata.writeImplicitData();
             if (mounted) {
               Navigator.pop(context);
-              widget.updateConfig(readFilter);
+              widget.updateConfig(readFilter, sortType, sourceFilter);
             }
           },
           child: Text("Confirm".tl),

@@ -495,10 +495,11 @@ class _ReaderScaffoldState extends State<_ReaderScaffold>
 
   Widget buildBottom() {
     // Use maxPage for display (excluding chapter comments page)
-    final displayPage = context.reader.page.clamp(1, context.reader.maxPage);
-    var text = "E${context.reader.chapter} : P$displayPage";
+    final maxPage = math.max(1, context.reader.maxPage);
+    final displayPage = context.reader.page.clamp(1, maxPage);
+    var text = "E${context.reader.chapter} : P$displayPage/$maxPage";
     if (context.reader.widget.chapters == null) {
-      text = "P$displayPage";
+      text = "P$displayPage/$maxPage";
     }
 
     final buttons = [
@@ -573,6 +574,15 @@ class _ReaderScaffoldState extends State<_ReaderScaffold>
           },
         ),
       ),
+      Tooltip(
+        message: "${"Jump to Page".tl} (G)",
+        child: IconButton(
+          icon: const Icon(Icons.shortcut_rounded),
+          onPressed: () {
+            context.reader.showJumpToPageDialog();
+          },
+        ),
+      ),
       if (context.reader.widget.chapters != null)
         Tooltip(
           message: "Chapters".tl,
@@ -632,14 +642,21 @@ class _ReaderScaffoldState extends State<_ReaderScaffold>
               return Row(
                 children: [
                   if (!small)
-                    Container(
-                      height: 24,
-                      padding: const EdgeInsets.fromLTRB(6, 2, 6, 0),
-                      decoration: BoxDecoration(
+                    Tooltip(
+                      message: "${"Jump to Page".tl} (G)",
+                      child: Material(
                         color: Theme.of(context).colorScheme.tertiaryContainer,
                         borderRadius: BorderRadius.circular(8),
+                        child: InkWell(
+                          borderRadius: BorderRadius.circular(8),
+                          onTap: () => context.reader.showJumpToPageDialog(),
+                          child: Container(
+                            height: 28,
+                            padding: const EdgeInsets.symmetric(horizontal: 8),
+                            child: Center(child: Text(text)),
+                          ),
+                        ),
                       ),
-                      child: Center(child: Text(text)),
                     ).paddingLeft(16),
                   const Spacer(),
                   for (var button in buttons)

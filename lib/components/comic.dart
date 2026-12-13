@@ -138,13 +138,17 @@ class ComicTile extends StatelessWidget {
         ? _buildDetailedMode(context)
         : _buildBriefMode(context);
 
+    final comicType = switch (comic) {
+      FavoriteItem item => item.type,
+      History item => item.type,
+      LocalComic item => item.comicType,
+      _ => ComicType.fromKey(comic.sourceKey),
+    };
     var isFavorite = appdata.settings['showFavoriteStatusOnTile']
-        ? LocalFavoritesManager()
-            .isExist(comic.id, ComicType(comic.sourceKey.hashCode))
+        ? LocalFavoritesManager().isExist(comic.id, comicType)
         : false;
     var progress = appdata.settings['showHistoryStatusOnTile']
-        ? HistoryManager()
-            .findProgress(comic.id, ComicType(comic.sourceKey.hashCode))
+        ? HistoryManager().findProgress(comic.id, comicType)
         : null;
     final historyPage =
         progress == null ? null : (progress.$1 == 0 ? 1 : progress.$1);

@@ -199,6 +199,9 @@ class HistoryManager with ChangeNotifier {
   /// with zero SQLite queries during scroll/build.
   Map<(String, int), (int, int?)>? _cachedProgress;
 
+  /// Cache of history (id, type) -> last read timestamp (ms since epoch).
+  Map<(String, int), int>? _cachedLastReadMs;
+
   static const int _maxCachedHistories = 64;
 
   /// Cache records recently accessed/modified by the app.
@@ -221,6 +224,7 @@ class HistoryManager with ChangeNotifier {
     _db = sqlite3.open("${App.dataPath}/history.db");
     configureSqliteDatabase(_db);
     _cachedProgress = null;
+    _cachedLastReadMs = null;
     cachedHistories.clear();
 
     _db.execute("""
@@ -293,10 +297,11 @@ class HistoryManager with ChangeNotifier {
       _haveAsyncTask = false;
     }
     final cacheKey = (newItem.id, newItem.type.value);
-    if (_cachedProgress == null) {
+    if (_cachedProgress == null || _cachedLastReadMs == null) {
       updateCache();
     } else {
       _cachedProgress![cacheKey] = (newItem.page, newItem.maxPage);
+      _cachedLastReadMs![cacheKey] = newItem.time.millisecondsSinceEpoch;
     }
     _putCachedHistory(cacheKey, newItem);
     notifyListeners();
@@ -320,10 +325,11 @@ class HistoryManager with ChangeNotifier {
       newItem.group
     ]);
     final cacheKey = (newItem.id, newItem.type.value);
-    if (_cachedProgress == null) {
+    if (_cachedProgress == null || _cachedLastReadMs == null) {
       updateCache();
     } else {
       _cachedProgress![cacheKey] = (newItem.page, newItem.maxPage);
+      _cachedLastReadMs![cacheKey] = newItem.time.millisecondsSinceEpoch;
     }
     _putCachedHistory(cacheKey, newItem);
     notifyListeners();
@@ -332,6 +338,7 @@ class HistoryManager with ChangeNotifier {
   void clearHistory() {
     _db.execute("delete from history;");
     _cachedProgress = {};
+    _cachedLastReadMs = {};
     cachedHistories.clear();
     notifyListeners();
   }
@@ -368,27 +375,48 @@ void clearUnfavoritedHistory() {
     """, [id, type.value]);
     final cacheKey = (id, type.value);
     _cachedProgress?.remove(cacheKey);
+    _cachedLastReadMs?.remove(cacheKey);
     cachedHistories.remove(cacheKey);
     notifyListeners();
   }
 
   void updateCache() {
     final progress = <(String, int), (int, int?)>{};
+    final lastReadMs = <(String, int), int>{};
     var res = _db.select("""
-        select id, type, page, max_page from history;
+        select id, type, page, max_page, time from history;
       """);
     for (var element in res) {
-      progress[(element["id"] as String, element["type"] as int)] = (
+      final key = (element["id"] as String, element["type"] as int);
+      progress[key] = (
         (element["page"] as int?) ?? 0,
         element["max_page"] as int?,
       );
+      lastReadMs[key] = (element["time"] as int?) ?? 0;
     }
     _cachedProgress = progress;
+    _cachedLastReadMs = lastReadMs;
     for (var key in cachedHistories.keys.toList()) {
       if (!_cachedProgress!.containsKey(key)) {
         cachedHistories.remove(key);
       }
     }
+  }
+
+  /// O(1) pure-memory snapshot of `(id, type.value) -> (page, maxPage)`.
+  Map<(String, int), (int, int?)> get progressSnapshot {
+    if (_cachedProgress == null) {
+      updateCache();
+    }
+    return Map.unmodifiable(_cachedProgress!);
+  }
+
+  /// O(1) pure-memory snapshot of `(id, type.value) -> lastReadMs`.
+  Map<(String, int), int> get lastReadMsSnapshot {
+    if (_cachedLastReadMs == null) {
+      updateCache();
+    }
+    return Map.unmodifiable(_cachedLastReadMs!);
   }
 
   /// O(1) pure-memory lookup for `(page, maxPage)` reading progress.
@@ -454,6 +482,7 @@ void clearUnfavoritedHistory() {
   void close() {
     isInitialized = false;
     _cachedProgress = null;
+    _cachedLastReadMs = null;
     cachedHistories.clear();
     ImageFavoriteManager().clearCache();
     _db.dispose();
