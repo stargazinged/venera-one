@@ -26,6 +26,61 @@ require File.expand_path(File.join('packages', 'flutter_tools', 'bin', 'podhelpe
 
 flutter_macos_podfile_setup
 
+# CocoaPods does not execute `prepare_command` for local `:path` pods used by
+# Flutter plugins, and upstream `flutter_qjs/cxx/prebuild.sh` references the
+# removed `quickjs/VERSION` path. Materialize `macos/cxx` deterministically
+# before pod evaluation so `flutter_qjs.framework` is always compiled & bundled.
+def prepare_flutter_qjs_macos_sources!(macos_root)
+  symlink = File.join(macos_root, 'Flutter', 'ephemeral', '.symlinks', 'plugins', 'flutter_qjs')
+  return unless File.exist?(symlink)
+
+  plugin_root = File.realpath(symlink)
+  src_cxx = File.join(plugin_root, 'cxx')
+  qjs_dir = File.join(src_cxx, 'quickjs-ng')
+  dst_cxx = File.join(plugin_root, 'macos', 'cxx')
+  return unless File.directory?(qjs_dir)
+
+  ffi_h_src = File.join(src_cxx, 'ffi.h')
+  ffi_cpp_src = File.join(src_cxx, 'ffi.cpp')
+  qjs_c_src = File.join(qjs_dir, 'quickjs.c')
+  version_file = File.join(qjs_dir, 'VERSION')
+  return unless File.file?(ffi_h_src) && File.file?(ffi_cpp_src) && File.file?(qjs_c_src)
+
+  version = File.file?(version_file) ? File.read(version_file).strip : 'unknown'
+  version = 'unknown' if version.empty?
+
+  marker_targets = [
+    File.join(dst_cxx, 'ffi.h'),
+    File.join(dst_cxx, 'ffi.cpp'),
+    File.join(dst_cxx, 'quickjs.c'),
+  ]
+  sources = [ffi_h_src, ffi_cpp_src, qjs_c_src, *(File.file?(version_file) ? [version_file] : [])]
+  if marker_targets.all? { |f| File.file?(f) } &&
+     sources.map { |f| File.mtime(f) }.max <= marker_targets.map { |f| File.mtime(f) }.min
+    return
+  end
+
+  require 'fileutils'
+  FileUtils.rm_rf(dst_cxx)
+  FileUtils.mkdir_p(dst_cxx)
+  Dir.children(qjs_dir).each do |entry|
+    next if entry == 'quickjs.c' || entry == 'VERSION'
+    src_entry = File.join(qjs_dir, entry)
+    FileUtils.cp_r(src_entry, File.join(dst_cxx, entry))
+  end
+  File.write(
+    File.join(dst_cxx, 'ffi.h'),
+    File.read(ffi_h_src).gsub('#include "quickjs-ng/quickjs.h"', '#include "quickjs.h"')
+  )
+  FileUtils.cp(ffi_cpp_src, File.join(dst_cxx, 'ffi.cpp'))
+  File.write(
+    File.join(dst_cxx, 'quickjs.c'),
+    "#define CONFIG_VERSION \"#{version}\"\n#define DUMP_LEAKS 1\n" + File.read(qjs_c_src)
+  )
+end
+
+prepare_flutter_qjs_macos_sources!(File.dirname(File.realpath(__FILE__)))
+
 target 'Runner' do
   use_frameworks!
   use_modular_headers!
